@@ -1,0 +1,1232 @@
+//@version=6
+indicator("KAI S+]", overlay=true, max_boxes_count=120, max_labels_count=500, max_lines_count=100)
+
+//=============================================================================
+// MODEL
+// 1) Find confirmed rejection points on the 4H chart.
+// 2) Merge nearby rejection points into key support/resistance zones.
+// 3) On the entry timeframe (default 15m), print BUY/SELL after rejection
+//    OR a confirmed breakout of a qualified key zone.
+// 4) Also publish pending BUY LIMIT / SELL LIMIT prices from the nearest
+//    qualified key zones.
+// 5) Structural SL:
+//    BUY  -> $7 below the complete zone.
+//    SELL -> $7 above the complete zone.
+// 6) TP is always calculated at exact 1:2 RR from the actual SL distance,
+//    then displayed as an exact market PRICE.
+// 7) At a selectable +$5 to +$10 price move:
+//    close 50% and move the remaining SL to exact breakeven.
+// 8) Track historical virtual trades and calculate Win Rate, RR,
+//    Gross Profit, Gross Loss, Net Profit and Net R.
+//
+// NON-REPAINT RULES
+// - HTF zones use only CLOSED HTF candles.
+// - HTF pivots require right-side confirmation.
+// - BUY/SELL confirmation signals print only on CLOSED entry candles.
+// - Historical signals are not deleted or moved.
+// - V10 uses normal-size chart labels to stay readable without crowding.
+//=============================================================================
+
+//-----------------------------------------------------------------------------
+// Inputs
+//-----------------------------------------------------------------------------
+groupZones = "1. Key Zones"
+zoneTF       = input.timeframe("240", "Key-zone timeframe", group=groupZones)
+pivotLeft    = input.int(3, "Pivot left bars", minval=1, maxval=20, group=groupZones)
+pivotRight   = input.int(3, "Pivot right bars", minval=1, maxval=20, group=groupZones)
+atrLen       = input.int(14, "HTF ATR length", minval=1, group=groupZones)
+mergeAtr     = input.float(0.45, "Merge rejection points within ATR", minval=0.05, step=0.05, group=groupZones)
+zonePadAtr   = input.float(0.12, "Zone padding (ATR)", minval=0.01, step=0.01, group=groupZones)
+minTouches   = input.int(1, "Minimum rejection points", minval=1, maxval=10, group=groupZones)
+maxZones     = input.int(10, "Maximum support/resistance zones", minval=1, maxval=10, group=groupZones)
+
+groupEntry = "2. BUY / SELL Signals"
+entryTF                = input.timeframe("5", "Entry timeframe", group=groupEntry)
+enforceEntryTF         = input.bool(true, "Only signal on selected entry timeframe", group=groupEntry)
+signalMode             = input.string("Balanced", "Signal frequency", options=["Frequent", "Balanced", "Strict"], group=groupEntry)
+signalZoneBufferATR    = input.float(0.18, "Zone reaction buffer (ATR)", minval=0.0, maxval=1.0, step=0.02, group=groupEntry)
+wickToBody             = input.float(0.10, "Minimum rejection wick/body", minval=0.0, step=0.05, group=groupEntry)
+includeBreakoutSignals = input.bool(true, "Add zone breakout BUY/SELL signals", group=groupEntry)
+breakoutBodyFrac       = input.float(0.45, "Breakout minimum body %", minval=0.10, maxval=1.0, step=0.05, group=groupEntry)
+cooldownBars           = input.int(1, "Signal / trade cooldown bars", minval=0, maxval=100, group=groupEntry)
+
+groupLimits = "3. BUY LIMIT / SELL LIMIT"
+showLimits     = input.bool(true, "Show current limit orders", group=groupLimits)
+limitPriceMode = input.string("Zone Midpoint", "Limit price", options=["Zone Midpoint", "First Zone Edge"], group=groupLimits)
+limitLineBars  = input.int(35, "Limit line projection bars", minval=5, maxval=200, group=groupLimits)
+
+groupFilter = "4. Optional Filter"
+useTrendFilter = input.bool(false, "Use EMA trend filter for confirmation signals", group=groupFilter)
+emaLen         = input.int(200, "EMA length", minval=1, group=groupFilter)
+
+groupRisk = "5. Risk / Targets"
+showTradeLevels = input.bool(true, "Show latest Entry / SL / TP", group=groupRisk)
+slAtrBuffer     = input.float(0.15, "SL buffer (chart ATR)", minval=0.0, step=0.05, group=groupRisk)
+zoneSLBuffer    = input.float(7.0, "SL outside zone ($)", minval=0.1, step=0.1, group=groupRisk, tooltip="BUY: SL is this amount below the complete support/broken-resistance zone. SELL: SL is this amount above the complete resistance/broken-support zone.")
+targetRR        = input.float(2.0, "Final TP RR", minval=0.1, step=0.1, group=groupRisk)
+beTriggerUSD    = input.float(9.0, "Close 50% + BE after ($)", minval=5.0, maxval=10.0, step=0.5, group=groupRisk, tooltip="Choose any breakeven trigger from $5 to $10. Example: 9.0 means after price moves $9 in profit, close 50% and move the remaining SL to exact entry.")
+tradeLineBars   = input.int(35, "Trade line projection bars", minval=5, maxval=200, group=groupRisk)
+
+groupStats = "6. Win Rate / Profit Statistics"
+statsEntryModel = input.string("Confirmation Signals", "Statistics entry model", options=["Confirmation Signals", "Limit Orders"], group=groupStats)
+sameBarRule     = input.string("SL First", "If TP and SL hit same candle", options=["SL First", "TP First"], group=groupStats)
+lotSize         = input.float(0.01, "Lot size", minval=0.0001, step=0.01, group=groupStats)
+contractSize    = input.float(100.0, "Contract size", minval=0.0001, step=1.0, group=groupStats, tooltip="For many XAUUSD brokers, 1.00 lot = 100 oz. Verify with your broker.")
+currencySymbol  = input.string("$", "P/L currency symbol", group=groupStats)
+showResultLabels = input.bool(true, "Mark historical TP / SL results", group=groupStats)
+
+groupDisplay = "7. Display"
+showUnconfirmed = input.bool(false, "Show zones before minimum touches", group=groupDisplay)
+showDashboard   = input.bool(true, "Show statistics dashboard", group=groupDisplay)
+
+//-----------------------------------------------------------------------------
+// Colors
+//-----------------------------------------------------------------------------
+zoneBgQualified = color.new(color.gray, 79)
+zoneBgPending   = color.new(color.gray, 92)
+zoneBorder      = color.new(color.gray, 35)
+
+//-----------------------------------------------------------------------------
+// Closed HTF rejection points
+//-----------------------------------------------------------------------------
+// [1] + lookahead_on requests the PREVIOUS CLOSED HTF candle.
+// The developing HTF candle therefore cannot move a confirmed zone.
+[phHTF, plHTF, atrHTF, closedHTFTime] = request.security(
+     syminfo.tickerid,
+     zoneTF,
+     [ta.pivothigh(high, pivotLeft, pivotRight)[1],
+      ta.pivotlow(low, pivotLeft, pivotRight)[1],
+      ta.atr(atrLen)[1],
+      time[1]],
+     gaps=barmerge.gaps_off,
+     lookahead=barmerge.lookahead_on)
+
+newClosedHTFBar = ta.change(closedHTFTime) != 0
+
+//-----------------------------------------------------------------------------
+// Zone storage
+//-----------------------------------------------------------------------------
+var float[] resCenter  = array.new_float()
+var float[] resTop     = array.new_float()
+var float[] resBottom  = array.new_float()
+var int[]   resTouches = array.new_int()
+var box[]   resBoxes   = array.new_box()
+
+var float[] supCenter  = array.new_float()
+var float[] supTop     = array.new_float()
+var float[] supBottom  = array.new_float()
+var int[]   supTouches = array.new_int()
+var box[]   supBoxes   = array.new_box()
+
+//-----------------------------------------------------------------------------
+// Zone helpers
+//-----------------------------------------------------------------------------
+f_zoneColor(int touches) =>
+    touches >= minTouches ? zoneBgQualified : (showUnconfirmed ? zoneBgPending : color.new(color.gray, 100))
+
+f_upsertZone(
+     float price,
+     float atrValue,
+     float[] centers,
+     float[] tops,
+     float[] bottoms,
+     int[] touches,
+     box[] boxes) =>
+
+    float tolerance = atrValue * mergeAtr
+    float padding   = atrValue * zonePadAtr
+    int bestIndex   = -1
+    float bestDist  = 1e10
+
+    int sz = array.size(centers)
+    if sz > 0
+        for i = 0 to sz - 1
+            float d = math.abs(price - array.get(centers, i))
+            if d <= tolerance and d < bestDist
+                bestDist := d
+                bestIndex := i
+
+    if bestIndex == -1
+        if array.size(centers) >= maxZones
+            box oldBox = array.shift(boxes)
+            box.delete(oldBox)
+            array.shift(centers)
+            array.shift(tops)
+            array.shift(bottoms)
+            array.shift(touches)
+
+        float zTop = price + padding
+        float zBot = price - padding
+
+        array.push(centers, price)
+        array.push(tops, zTop)
+        array.push(bottoms, zBot)
+        array.push(touches, 1)
+
+        box newBox = box.new(
+             left=time,
+             top=zTop,
+             right=time,
+             bottom=zBot,
+             xloc=xloc.bar_time,
+             extend=extend.right,
+             border_color=zoneBorder,
+             bgcolor=f_zoneColor(1))
+        array.push(boxes, newBox)
+
+    else
+        int oldTouches = array.get(touches, bestIndex)
+        float oldCenter = array.get(centers, bestIndex)
+        float newCenter = (oldCenter * oldTouches + price) / (oldTouches + 1)
+        float newTop = math.max(array.get(tops, bestIndex), price + padding)
+        float newBottom = math.min(array.get(bottoms, bestIndex), price - padding)
+        int newTouches = oldTouches + 1
+
+        array.set(centers, bestIndex, newCenter)
+        array.set(tops, bestIndex, newTop)
+        array.set(bottoms, bestIndex, newBottom)
+        array.set(touches, bestIndex, newTouches)
+
+        box bx = array.get(boxes, bestIndex)
+        box.set_top(bx, newTop)
+        box.set_bottom(bx, newBottom)
+        box.set_bgcolor(bx, f_zoneColor(newTouches))
+        box.set_border_color(bx, zoneBorder)
+
+f_refreshBoxes(int[] touches, box[] boxes) =>
+    int sz = array.size(boxes)
+    if sz > 0
+        for i = 0 to sz - 1
+            box.set_bgcolor(array.get(boxes, i), f_zoneColor(array.get(touches, i)))
+
+f_countQualified(int[] arr) =>
+    int count = 0
+    int sz = array.size(arr)
+    if sz > 0
+        for i = 0 to sz - 1
+            if array.get(arr, i) >= minTouches
+                count += 1
+    count
+
+//-----------------------------------------------------------------------------
+// Build key zones
+//-----------------------------------------------------------------------------
+if newClosedHTFBar and not na(atrHTF)
+    if not na(phHTF)
+        f_upsertZone(phHTF, atrHTF, resCenter, resTop, resBottom, resTouches, resBoxes)
+    if not na(plHTF)
+        f_upsertZone(plHTF, atrHTF, supCenter, supTop, supBottom, supTouches, supBoxes)
+
+f_refreshBoxes(resTouches, resBoxes)
+f_refreshBoxes(supTouches, supBoxes)
+
+//-----------------------------------------------------------------------------
+// Nearest qualified zone helpers
+//-----------------------------------------------------------------------------
+f_nearestSupportBelow(float price) =>
+    float resultCenter = na
+    float resultTop = na
+    float resultBottom = na
+    float bestDistance = 1e10
+    int sz = array.size(supCenter)
+
+    if sz > 0 and not na(price)
+        for i = 0 to sz - 1
+            if array.get(supTouches, i) >= minTouches
+                float c = array.get(supCenter, i)
+                float t = array.get(supTop, i)
+                float b = array.get(supBottom, i)
+                float d = price - c
+
+                if c < price and d >= 0 and d < bestDistance
+                    bestDistance := d
+                    resultCenter := c
+                    resultTop := t
+                    resultBottom := b
+
+    [resultCenter, resultTop, resultBottom]
+
+f_nearestResistanceAbove(float price) =>
+    float resultCenter = na
+    float resultTop = na
+    float resultBottom = na
+    float bestDistance = 1e10
+    int sz = array.size(resCenter)
+
+    if sz > 0 and not na(price)
+        for i = 0 to sz - 1
+            if array.get(resTouches, i) >= minTouches
+                float c = array.get(resCenter, i)
+                float t = array.get(resTop, i)
+                float b = array.get(resBottom, i)
+                float d = c - price
+
+                if c > price and d >= 0 and d < bestDistance
+                    bestDistance := d
+                    resultCenter := c
+                    resultTop := t
+                    resultBottom := b
+
+    [resultCenter, resultTop, resultBottom]
+
+f_nextResistanceAbove(float price) =>
+    float result = na
+    int sz = array.size(resCenter)
+    if sz > 0
+        for i = 0 to sz - 1
+            if array.get(resTouches, i) >= minTouches
+                float candidate = array.get(resBottom, i)
+                if candidate > price and (na(result) or candidate < result)
+                    result := candidate
+    result
+
+f_nextSupportBelow(float price) =>
+    float result = na
+    int sz = array.size(supCenter)
+    if sz > 0
+        for i = 0 to sz - 1
+            if array.get(supTouches, i) >= minTouches
+                float candidate = array.get(supTop, i)
+                if candidate < price and (na(result) or candidate > result)
+                    result := candidate
+    result
+
+f_buyLimitPrice(float center, float top) =>
+    limitPriceMode == "First Zone Edge" ? top : center
+
+f_sellLimitPrice(float center, float bottom) =>
+    limitPriceMode == "First Zone Edge" ? bottom : center
+
+//-----------------------------------------------------------------------------
+// Entry-timeframe BUY / SELL engine
+//-----------------------------------------------------------------------------
+// This version keeps the 4H key-zone logic, but avoids requiring a perfect
+// full rejection outside the zone on every setup.
+//
+// Frequent:
+//   - Allows a reaction slightly inside/around the zone.
+//   - Bullish/bearish candle pressure is enough.
+// Balanced:
+//   - Requires the candle to recover beyond the zone midpoint.
+//   - Requires a clearer rejection candle.
+// Strict:
+//   - Original style: exact touch + full close back beyond the zone edge.
+//
+// Breakout module:
+//   - BUY when price closes strongly above qualified resistance.
+//   - SELL when price closes strongly below qualified support.
+// This is what adds useful signals during strong directional 15m trends.
+//-----------------------------------------------------------------------------
+float body        = math.abs(close - open)
+float candleRange = math.max(high - low, syminfo.mintick)
+float upperWick   = high - math.max(open, close)
+float lowerWick   = math.min(open, close) - low
+float safeBody    = math.max(body, syminfo.mintick)
+float bodyFrac    = body / candleRange
+float entryATR    = ta.atr(14)
+float sigBuffer   = entryATR * signalZoneBufferATR
+
+bool bullPressure = close > open and close >= low + candleRange * 0.52
+bool bearPressure = close < open and close <= high - candleRange * 0.52
+
+bool bullReject = close > open and close > (high + low) * 0.5 and lowerWick / safeBody >= wickToBody
+bool bearReject = close < open and close < (high + low) * 0.5 and upperWick / safeBody >= wickToBody
+
+// ----- Support reactions = BUY candidates
+bool buyRejectionSetup = false
+float buyRejectionTop = na
+float buyRejectionBottom = na
+float buyRejectionDistance = 1e10
+
+// ----- Resistance breakouts = BUY candidates
+bool buyBreakoutSetup = false
+float buyBreakoutTop = na
+float buyBreakoutBottom = na
+float buyBreakoutDistance = 1e10
+
+// ----- Resistance reactions = SELL candidates
+bool sellRejectionSetup = false
+float sellRejectionTop = na
+float sellRejectionBottom = na
+float sellRejectionDistance = 1e10
+
+// ----- Support breakouts = SELL candidates
+bool sellBreakoutSetup = false
+float sellBreakoutTop = na
+float sellBreakoutBottom = na
+float sellBreakoutDistance = 1e10
+
+int supSize = array.size(supCenter)
+if supSize > 0
+    for i = 0 to supSize - 1
+        if array.get(supTouches, i) >= minTouches
+            float zTop = array.get(supTop, i)
+            float zBot = array.get(supBottom, i)
+            float zMid = array.get(supCenter, i)
+
+            bool exactTouch = low <= zTop and high >= zBot
+            bool bufferedTouch = low <= zTop + sigBuffer and high >= zBot - sigBuffer
+
+            bool frequentBuy = bufferedTouch and close >= zBot and bullPressure
+            bool balancedBuy = bufferedTouch and close >= zMid and bullReject
+            bool strictBuy = exactTouch and close > zTop and bullReject
+
+            bool reactionConfirmed =
+                 signalMode == "Frequent" ? frequentBuy :
+                 signalMode == "Balanced" ? balancedBuy :
+                 strictBuy
+
+            float reactionDist = math.abs(close - zMid)
+
+            if reactionConfirmed and reactionDist < buyRejectionDistance
+                buyRejectionSetup := true
+                buyRejectionTop := zTop
+                buyRejectionBottom := zBot
+                buyRejectionDistance := reactionDist
+
+            // Strong close below support = SELL breakout.
+            bool brokeSupport =
+                 includeBreakoutSignals and
+                 close[1] >= zBot and
+                 close < zBot and
+                 close < open and
+                 bodyFrac >= breakoutBodyFrac
+
+            if brokeSupport and reactionDist < sellBreakoutDistance
+                sellBreakoutSetup := true
+                sellBreakoutTop := zTop
+                sellBreakoutBottom := zBot
+                sellBreakoutDistance := reactionDist
+
+int resSize = array.size(resCenter)
+if resSize > 0
+    for i = 0 to resSize - 1
+        if array.get(resTouches, i) >= minTouches
+            float zTop = array.get(resTop, i)
+            float zBot = array.get(resBottom, i)
+            float zMid = array.get(resCenter, i)
+
+            bool exactTouch = high >= zBot and low <= zTop
+            bool bufferedTouch = high >= zBot - sigBuffer and low <= zTop + sigBuffer
+
+            bool frequentSell = bufferedTouch and close <= zTop and bearPressure
+            bool balancedSell = bufferedTouch and close <= zMid and bearReject
+            bool strictSell = exactTouch and close < zBot and bearReject
+
+            bool reactionConfirmed =
+                 signalMode == "Frequent" ? frequentSell :
+                 signalMode == "Balanced" ? balancedSell :
+                 strictSell
+
+            float reactionDist = math.abs(close - zMid)
+
+            if reactionConfirmed and reactionDist < sellRejectionDistance
+                sellRejectionSetup := true
+                sellRejectionTop := zTop
+                sellRejectionBottom := zBot
+                sellRejectionDistance := reactionDist
+
+            // Strong close above resistance = BUY breakout.
+            bool brokeResistance =
+                 includeBreakoutSignals and
+                 close[1] <= zTop and
+                 close > zTop and
+                 close > open and
+                 bodyFrac >= breakoutBodyFrac
+
+            if brokeResistance and reactionDist < buyBreakoutDistance
+                buyBreakoutSetup := true
+                buyBreakoutTop := zTop
+                buyBreakoutBottom := zBot
+                buyBreakoutDistance := reactionDist
+
+// Prefer a true zone rejection when both modules fire on the same candle.
+bool buySetup = buyRejectionSetup or buyBreakoutSetup
+bool sellSetup = sellRejectionSetup or sellBreakoutSetup
+
+bool buySignalIsBreakout = buyBreakoutSetup and not buyRejectionSetup
+bool sellSignalIsBreakout = sellBreakoutSetup and not sellRejectionSetup
+
+// These bases are used for structural SL placement.
+float buyZoneTop = buyRejectionSetup ? buyRejectionTop : buyBreakoutTop
+float buyZoneBottom = buyRejectionSetup ? buyRejectionBottom : buyBreakoutBottom
+float sellZoneTop = sellRejectionSetup ? sellRejectionTop : sellBreakoutTop
+float sellZoneBottom = sellRejectionSetup ? sellRejectionBottom : sellBreakoutBottom
+
+bool entryTfOK = not enforceEntryTF or timeframe.period == entryTF
+
+float ema = ta.ema(close, emaLen)
+bool buyTrendOK  = not useTrendFilter or close > ema
+bool sellTrendOK = not useTrendFilter or close < ema
+
+var int lastSignalBar = na
+bool signalCooldownOK = na(lastSignalBar) or bar_index - lastSignalBar > cooldownBars
+
+bool buySignal  = barstate.isconfirmed and entryTfOK and signalCooldownOK and buySetup and buyTrendOK
+bool sellSignal = barstate.isconfirmed and entryTfOK and signalCooldownOK and sellSetup and sellTrendOK
+
+// If both directions trigger on the exact same candle, keep the one with the
+// stronger candle direction instead of printing contradictory labels.
+if buySignal and sellSignal
+    if close > open
+        sellSignal := false
+    else if close < open
+        buySignal := false
+    else
+        buySignal := false
+        sellSignal := false
+
+if buySignal or sellSignal
+    lastSignalBar := bar_index
+
+//-----------------------------------------------------------------------------
+// Current BUY LIMIT / SELL LIMIT from the nearest qualified zones
+//-----------------------------------------------------------------------------
+[curBuyCenter, curBuyTop, curBuyBottom] = f_nearestSupportBelow(close)
+[curSellCenter, curSellTop, curSellBottom] = f_nearestResistanceAbove(close)
+
+float buyLimitPrice = not na(curBuyCenter) ? f_buyLimitPrice(curBuyCenter, curBuyTop) : na
+float sellLimitPrice = not na(curSellCenter) ? f_sellLimitPrice(curSellCenter, curSellBottom) : na
+
+float chartATR = ta.atr(14)
+// Risk is structural: the stop is always zoneSLBuffer price units
+// OUTSIDE the zone. TP is then targetRR times the actual risk distance.
+//
+// Trade management:
+// - Choose a trigger anywhere from +$5 to +$10.
+// - At that price move, close 50%.
+// - Immediately move the remaining 50% stop to exact breakeven.
+// - Remaining 50% continues to the final 1:2 TP.
+float beTriggerDistance = beTriggerUSD
+float partialFraction = 0.50
+float runnerFraction = 0.50
+
+// Structural stops: always place the stop OUTSIDE the complete zone.
+float buyLimitSL = not na(buyLimitPrice) ? curBuyBottom - zoneSLBuffer : na
+float sellLimitSL = not na(sellLimitPrice) ? curSellTop + zoneSLBuffer : na
+
+float buyLimitRisk = not na(buyLimitPrice) and not na(buyLimitSL) ? math.max(buyLimitPrice - buyLimitSL, syminfo.mintick) : na
+float sellLimitRisk = not na(sellLimitPrice) and not na(sellLimitSL) ? math.max(sellLimitSL - sellLimitPrice, syminfo.mintick) : na
+
+// TP is always 1:targetRR from the actual structural risk.
+float buyLimitTP = not na(buyLimitPrice) and not na(buyLimitRisk) ? buyLimitPrice + buyLimitRisk * targetRR : na
+float sellLimitTP = not na(sellLimitPrice) and not na(sellLimitRisk) ? sellLimitPrice - sellLimitRisk * targetRR : na
+
+float buyLimitRR = not na(buyLimitRisk) ? targetRR : na
+float sellLimitRR = not na(sellLimitRisk) ? targetRR : na
+
+//-----------------------------------------------------------------------------
+// Current limit-order drawings
+//-----------------------------------------------------------------------------
+var line buyLimitLine = na
+var line buyLimitSLLine = na
+var line buyLimitTPLine = na
+var label buyLimitLabel = na
+
+var line sellLimitLine = na
+var line sellLimitSLLine = na
+var line sellLimitTPLine = na
+var label sellLimitLabel = na
+
+if barstate.islast
+    if not na(buyLimitLine)
+        line.delete(buyLimitLine)
+        buyLimitLine := na
+    if not na(buyLimitSLLine)
+        line.delete(buyLimitSLLine)
+        buyLimitSLLine := na
+    if not na(buyLimitTPLine)
+        line.delete(buyLimitTPLine)
+        buyLimitTPLine := na
+    if not na(buyLimitLabel)
+        label.delete(buyLimitLabel)
+        buyLimitLabel := na
+
+    if not na(sellLimitLine)
+        line.delete(sellLimitLine)
+        sellLimitLine := na
+    if not na(sellLimitSLLine)
+        line.delete(sellLimitSLLine)
+        sellLimitSLLine := na
+    if not na(sellLimitTPLine)
+        line.delete(sellLimitTPLine)
+        sellLimitTPLine := na
+    if not na(sellLimitLabel)
+        label.delete(sellLimitLabel)
+        sellLimitLabel := na
+
+    if showLimits and not na(buyLimitPrice)
+        buyLimitLine := line.new(bar_index, buyLimitPrice, bar_index + limitLineBars, buyLimitPrice, color=color.new(color.aqua, 0), width=1, style=line.style_dashed)
+        buyLimitSLLine := line.new(bar_index, buyLimitSL, bar_index + limitLineBars, buyLimitSL, color=color.new(color.red, 45), width=1, style=line.style_dotted)
+        buyLimitTPLine := line.new(bar_index, buyLimitTP, bar_index + limitLineBars, buyLimitTP, color=color.new(color.green, 45), width=1, style=line.style_dotted)
+        buyLimitLabel := label.new(
+             bar_index + limitLineBars,
+             buyLimitPrice,
+             "BUY LMT " + str.tostring(buyLimitPrice, format.mintick) +
+             "\nSL " + str.tostring(buyLimitSL, format.mintick) +
+             " | TP " + str.tostring(buyLimitTP, format.mintick) +
+             " | 1:" + str.tostring(buyLimitRR, "#.##"),
+             style=label.style_label_left,
+             color=color.new(color.aqua, 8),
+             textcolor=color.black,
+             size=size.tiny)
+
+    if showLimits and not na(sellLimitPrice)
+        sellLimitLine := line.new(bar_index, sellLimitPrice, bar_index + limitLineBars, sellLimitPrice, color=color.new(color.orange, 0), width=1, style=line.style_dashed)
+        sellLimitSLLine := line.new(bar_index, sellLimitSL, bar_index + limitLineBars, sellLimitSL, color=color.new(color.red, 45), width=1, style=line.style_dotted)
+        sellLimitTPLine := line.new(bar_index, sellLimitTP, bar_index + limitLineBars, sellLimitTP, color=color.new(color.green, 45), width=1, style=line.style_dotted)
+        sellLimitLabel := label.new(
+             bar_index + limitLineBars,
+             sellLimitPrice,
+             "SELL LMT " + str.tostring(sellLimitPrice, format.mintick) +
+             "\nSL " + str.tostring(sellLimitSL, format.mintick) +
+             " | TP " + str.tostring(sellLimitTP, format.mintick) +
+             " | 1:" + str.tostring(sellLimitRR, "#.##"),
+             style=label.style_label_left,
+             color=color.new(color.orange, 8),
+             textcolor=color.black,
+             size=size.tiny)
+
+//-----------------------------------------------------------------------------
+// Latest confirmed BUY / SELL trade drawings
+//-----------------------------------------------------------------------------
+var line entryLine = na
+var line slLine = na
+var line tpLine = na
+var label tradeLabel = na
+
+if buySignal
+    float entry = close
+    float sl = buyZoneBottom - zoneSLBuffer
+    float risk = math.max(entry - sl, syminfo.mintick)
+    float tp = entry + risk * targetRR
+    float rr = targetRR
+
+    if showTradeLevels
+        if not na(entryLine)
+            line.delete(entryLine)
+        if not na(slLine)
+            line.delete(slLine)
+        if not na(tpLine)
+            line.delete(tpLine)
+        if not na(tradeLabel)
+            label.delete(tradeLabel)
+
+        entryLine := line.new(bar_index, entry, bar_index + tradeLineBars, entry, color=color.new(color.blue, 15), width=1)
+        slLine := line.new(bar_index, sl, bar_index + tradeLineBars, sl, color=color.new(color.red, 12), width=1)
+        tpLine := line.new(bar_index, tp, bar_index + tradeLineBars, tp, color=color.new(color.green, 12), width=1)
+        tradeLabel := label.new(
+             bar_index,
+             low,
+             "BUY " + (buySignalIsBreakout ? "BO" : "REJ") +
+             "\nE " + str.tostring(entry, format.mintick) +
+             "\nSL " + str.tostring(sl, format.mintick) +
+             " | TP " + str.tostring(tp, format.mintick) +
+             " | 1:" + str.tostring(rr, "#.##"),
+             style=label.style_label_up,
+             color=color.new(color.green, 5),
+             textcolor=color.white,
+             size=size.small)
+
+if sellSignal
+    float entry = close
+    float sl = sellZoneTop + zoneSLBuffer
+    float risk = math.max(sl - entry, syminfo.mintick)
+    float tp = entry - risk * targetRR
+    float rr = targetRR
+
+    if showTradeLevels
+        if not na(entryLine)
+            line.delete(entryLine)
+        if not na(slLine)
+            line.delete(slLine)
+        if not na(tpLine)
+            line.delete(tpLine)
+        if not na(tradeLabel)
+            label.delete(tradeLabel)
+
+        entryLine := line.new(bar_index, entry, bar_index + tradeLineBars, entry, color=color.new(color.blue, 15), width=1)
+        slLine := line.new(bar_index, sl, bar_index + tradeLineBars, sl, color=color.new(color.red, 12), width=1)
+        tpLine := line.new(bar_index, tp, bar_index + tradeLineBars, tp, color=color.new(color.green, 12), width=1)
+        tradeLabel := label.new(
+             bar_index,
+             high,
+             "SELL " + (sellSignalIsBreakout ? "BO" : "REJ") +
+             "\nE " + str.tostring(entry, format.mintick) +
+             "\nSL " + str.tostring(sl, format.mintick) +
+             " | TP " + str.tostring(tp, format.mintick) +
+             " | 1:" + str.tostring(rr, "#.##"),
+             style=label.style_label_down,
+             color=color.new(color.red, 5),
+             textcolor=color.white,
+             size=size.small)
+
+//-----------------------------------------------------------------------------
+// Historical LIMIT fills for the statistics engine
+// The order used on candle N is based on the nearest qualified zone relative
+// to candle N-1 close, so the limit is known before candle N trades.
+//-----------------------------------------------------------------------------
+[histBuyCenter, histBuyTop, histBuyBottom] = f_nearestSupportBelow(close[1])
+[histSellCenter, histSellTop, histSellBottom] = f_nearestResistanceAbove(close[1])
+
+float histBuyLimit = not na(histBuyCenter) ? f_buyLimitPrice(histBuyCenter, histBuyTop) : na
+float histSellLimit = not na(histSellCenter) ? f_sellLimitPrice(histSellCenter, histSellBottom) : na
+
+bool rawBuyLimitFill = barstate.isconfirmed and entryTfOK and not na(histBuyLimit) and close[1] > histBuyLimit and low <= histBuyLimit and high >= histBuyLimit
+bool rawSellLimitFill = barstate.isconfirmed and entryTfOK and not na(histSellLimit) and close[1] < histSellLimit and high >= histSellLimit and low <= histSellLimit
+
+// If a single candle touches both opposing pending orders, skip it because
+// the intrabar ordering is unknowable from OHLC data.
+bool buyLimitFill = rawBuyLimitFill and not rawSellLimitFill
+bool sellLimitFill = rawSellLimitFill and not rawBuyLimitFill
+
+//-----------------------------------------------------------------------------
+// Virtual trade statistics engine
+//-----------------------------------------------------------------------------
+var bool statTradeActive = false
+var int statDirection = 0             // +1 long, -1 short
+var float statEntry = na
+var float statSL = na
+var float statTP = na
+var float statRisk = na
+var float statRR = na
+var int statEntryBar = na
+var int lastStatEntryBar = na
+var bool statPartialTaken = false
+var float statPartialPrice = na
+var float statRealizedR = 0.0
+var float statRealizedCash = 0.0
+
+var int totalEntered = 0
+var int wins = 0
+var int losses = 0
+var int breakevenExits = 0
+var int partialsTaken = 0
+var float sumPlannedRR = 0.0
+var float grossProfit = 0.0
+var float grossLoss = 0.0
+var float grossProfitR = 0.0
+var float grossLossR = 0.0
+var float lastClosedRR = na
+
+// One-bar event flags for alerts.
+bool partialBEEvent = false
+bool finalTPEvent = false
+bool finalSLEvent = false
+bool breakevenExitEvent = false
+
+bool statsCooldownOK = na(lastStatEntryBar) or bar_index - lastStatEntryBar > cooldownBars
+
+bool wantLongConfirmation = statsEntryModel == "Confirmation Signals" and buySignal
+bool wantShortConfirmation = statsEntryModel == "Confirmation Signals" and sellSignal
+bool wantLongLimit = statsEntryModel == "Limit Orders" and buyLimitFill
+bool wantShortLimit = statsEntryModel == "Limit Orders" and sellLimitFill
+
+bool wantLongEntry = wantLongConfirmation or wantLongLimit
+bool wantShortEntry = wantShortConfirmation or wantShortLimit
+
+// Enter one virtual trade at a time.
+if not statTradeActive and statsCooldownOK and not (wantLongEntry and wantShortEntry)
+    if wantLongEntry
+        float e = wantLongConfirmation ? close : histBuyLimit
+        float zoneBottomForSL = wantLongConfirmation ? buyZoneBottom : histBuyBottom
+        float sl = zoneBottomForSL - zoneSLBuffer
+        float risk = math.max(e - sl, syminfo.mintick)
+        float tp = e + risk * targetRR
+        float plannedRR = targetRR
+
+        statTradeActive := true
+        statDirection := 1
+        statEntry := e
+        statSL := sl
+        statTP := tp
+        statRisk := risk
+        statRR := plannedRR
+        statEntryBar := bar_index
+        statPartialTaken := false
+        statPartialPrice := e + beTriggerDistance
+        statRealizedR := 0.0
+        statRealizedCash := 0.0
+        lastStatEntryBar := bar_index
+        totalEntered += 1
+        sumPlannedRR += plannedRR
+
+    else if wantShortEntry
+        float e = wantShortConfirmation ? close : histSellLimit
+        float zoneTopForSL = wantShortConfirmation ? sellZoneTop : histSellTop
+        float sl = zoneTopForSL + zoneSLBuffer
+        float risk = math.max(sl - e, syminfo.mintick)
+        float tp = e - risk * targetRR
+        float plannedRR = targetRR
+
+        statTradeActive := true
+        statDirection := -1
+        statEntry := e
+        statSL := sl
+        statTP := tp
+        statRisk := risk
+        statRR := plannedRR
+        statEntryBar := bar_index
+        statPartialTaken := false
+        statPartialPrice := e - beTriggerDistance
+        statRealizedR := 0.0
+        statRealizedCash := 0.0
+        lastStatEntryBar := bar_index
+        totalEntered += 1
+        sumPlannedRR += plannedRR
+
+// Confirmation entries happen at candle close, so their TP/SL evaluation starts
+// on the next candle. Limit entries can fill intrabar, so same-candle exit is
+// allowed and uses the selected conservative/optimistic same-bar rule.
+bool allowSameBarExit = statsEntryModel == "Limit Orders"
+bool canEvaluateExit = statTradeActive and (bar_index > statEntryBar or (allowSameBarExit and bar_index == statEntryBar))
+
+if canEvaluateExit
+    // The partial trigger sits between entry and final TP in normal setups.
+    bool partialHit = statDirection == 1 ? high >= statPartialPrice : low <= statPartialPrice
+    bool tpHit = statDirection == 1 ? high >= statTP : low <= statTP
+    bool stopHit = statDirection == 1 ? low <= statSL : high >= statSL
+
+    // ================================================================
+    // PHASE A: Before partial profit has been taken
+    // ================================================================
+    if not statPartialTaken
+        bool ambiguousTPStop = tpHit and stopHit
+        bool ambiguousPartialStop = partialHit and stopHit and not tpHit
+
+        bool takeFullStop = false
+        bool takePartialNow = false
+        bool takeFinalTPNow = false
+
+        if ambiguousTPStop
+            if sameBarRule == "TP First"
+                // Favorable intrabar path: price reaches partial, then TP.
+                takePartialNow := true
+                takeFinalTPNow := true
+            else
+                // Conservative intrabar path: original SL was hit first.
+                takeFullStop := true
+
+        else if ambiguousPartialStop
+            if sameBarRule == "TP First"
+                // Favorable path: partial is secured, then runner returns to BE.
+                takePartialNow := true
+            else
+                takeFullStop := true
+
+        else if tpHit
+            // Reaching final TP necessarily crosses the partial trigger first.
+            takePartialNow := true
+            takeFinalTPNow := true
+
+        else if partialHit
+            takePartialNow := true
+
+        else if stopHit
+            takeFullStop := true
+
+        // ---- Full original stop BEFORE partial
+        if takeFullStop
+            float fullLossMove = math.abs(statEntry - statSL)
+            float tradeLoss = fullLossMove * lotSize * contractSize
+
+            losses += 1
+            grossLoss += tradeLoss
+            grossLossR += 1.0
+            lastClosedRR := -1.0
+            finalSLEvent := true
+
+            if showResultLabels
+                label.new(
+                     bar_index,
+                     statSL,
+                     "SL ✕  -" + currencySymbol + str.tostring(tradeLoss, "#.##") +
+                     " | -1R",
+                     style=statDirection == 1 ? label.style_label_up : label.style_label_down,
+                     color=color.new(color.red, 0),
+                     textcolor=color.white,
+                     size=size.tiny)
+
+            statTradeActive := false
+            statDirection := 0
+            statEntry := na
+            statSL := na
+            statTP := na
+            statRisk := na
+            statRR := na
+            statEntryBar := na
+            statPartialTaken := false
+            statPartialPrice := na
+            statRealizedR := 0.0
+            statRealizedCash := 0.0
+
+        // ---- Take 50% partial and move remaining stop to breakeven
+        else if takePartialNow
+            float partialMove = math.abs(statPartialPrice - statEntry)
+            float partialCash = partialMove * lotSize * contractSize * partialFraction
+            float partialR = statRisk > 0 ? (partialMove / statRisk) * partialFraction : 0.0
+
+            grossProfit += partialCash
+            grossProfitR += partialR
+            statRealizedCash += partialCash
+            statRealizedR += partialR
+            partialsTaken += 1
+            statPartialTaken := true
+            statSL := statEntry
+            partialBEEvent := true
+
+            if showResultLabels
+                label.new(
+                     bar_index,
+                     statPartialPrice,
+                     "50% ✓ +$" + str.tostring(beTriggerUSD, "#.##") +
+                     " | BE " + str.tostring(statEntry, format.mintick),
+                     style=statDirection == 1 ? label.style_label_down : label.style_label_up,
+                     color=color.new(color.blue, 0),
+                     textcolor=color.white,
+                     size=size.tiny)
+
+            // Final TP also happened on this candle.
+            if takeFinalTPNow
+                float runnerMove = math.abs(statTP - statEntry)
+                float runnerCash = runnerMove * lotSize * contractSize * runnerFraction
+                float runnerR = statRisk > 0 ? (runnerMove / statRisk) * runnerFraction : 0.0
+                float totalTradeCash = statRealizedCash + runnerCash
+                float totalTradeR = statRealizedR + runnerR
+
+                grossProfit += runnerCash
+                grossProfitR += runnerR
+                wins += 1
+                lastClosedRR := totalTradeR
+                finalTPEvent := true
+
+                if showResultLabels
+                    label.new(
+                         bar_index,
+                         statTP,
+                         "TP ✓ +" + currencySymbol + str.tostring(totalTradeCash, "#.##") +
+                         " | +" + str.tostring(totalTradeR, "#.##") + "R",
+                         style=statDirection == 1 ? label.style_label_down : label.style_label_up,
+                         color=color.new(color.green, 0),
+                         textcolor=color.white,
+                         size=size.tiny)
+
+                statTradeActive := false
+                statDirection := 0
+                statEntry := na
+                statSL := na
+                statTP := na
+                statRisk := na
+                statRR := na
+                statEntryBar := na
+                statPartialTaken := false
+                statPartialPrice := na
+                statRealizedR := 0.0
+                statRealizedCash := 0.0
+
+            // Ambiguous partial+old-SL candle, favorable ordering selected:
+            // after partial, runner returns to breakeven on the same candle.
+            else if ambiguousPartialStop and sameBarRule == "TP First"
+                wins += 1
+                breakevenExits += 1
+                lastClosedRR := statRealizedR
+                breakevenExitEvent := true
+
+                if showResultLabels
+                    label.new(
+                         bar_index,
+                         statEntry,
+                         "50%+BE +" + currencySymbol + str.tostring(statRealizedCash, "#.##") +
+                         " | +" + str.tostring(statRealizedR, "#.##") + "R",
+                         style=label.style_label_left,
+                         color=color.new(color.gray, 20),
+                         textcolor=color.white,
+                         size=size.tiny)
+
+                statTradeActive := false
+                statDirection := 0
+                statEntry := na
+                statSL := na
+                statTP := na
+                statRisk := na
+                statRR := na
+                statEntryBar := na
+                statPartialTaken := false
+                statPartialPrice := na
+                statRealizedR := 0.0
+                statRealizedCash := 0.0
+
+    // ================================================================
+    // PHASE B: 50% already closed, runner stop is at breakeven
+    // ================================================================
+    else
+        bool runnerTPHit = statDirection == 1 ? high >= statTP : low <= statTP
+        bool breakevenHit = statDirection == 1 ? low <= statEntry : high >= statEntry
+
+        bool closeRunnerAtTP = false
+        bool closeRunnerAtBE = false
+
+        if runnerTPHit and breakevenHit
+            if sameBarRule == "TP First"
+                closeRunnerAtTP := true
+            else
+                closeRunnerAtBE := true
+        else if runnerTPHit
+            closeRunnerAtTP := true
+        else if breakevenHit
+            closeRunnerAtBE := true
+
+        if closeRunnerAtTP
+            float runnerMove = math.abs(statTP - statEntry)
+            float runnerCash = runnerMove * lotSize * contractSize * runnerFraction
+            float runnerR = statRisk > 0 ? (runnerMove / statRisk) * runnerFraction : 0.0
+            float totalTradeCash = statRealizedCash + runnerCash
+            float totalTradeR = statRealizedR + runnerR
+
+            grossProfit += runnerCash
+            grossProfitR += runnerR
+            wins += 1
+            lastClosedRR := totalTradeR
+            finalTPEvent := true
+
+            if showResultLabels
+                label.new(
+                     bar_index,
+                     statTP,
+                     "TP ✓ +" + currencySymbol + str.tostring(totalTradeCash, "#.##") +
+                     " | +" + str.tostring(totalTradeR, "#.##") + "R",
+                     style=statDirection == 1 ? label.style_label_down : label.style_label_up,
+                     color=color.new(color.green, 0),
+                     textcolor=color.white,
+                     size=size.tiny)
+
+            statTradeActive := false
+            statDirection := 0
+            statEntry := na
+            statSL := na
+            statTP := na
+            statRisk := na
+            statRR := na
+            statEntryBar := na
+            statPartialTaken := false
+            statPartialPrice := na
+            statRealizedR := 0.0
+            statRealizedCash := 0.0
+
+        else if closeRunnerAtBE
+            // The first 50% profit is already booked. The runner exits at entry,
+            // so there is no extra P/L on the remaining half.
+            wins += 1
+            breakevenExits += 1
+            lastClosedRR := statRealizedR
+            breakevenExitEvent := true
+
+            if showResultLabels
+                label.new(
+                     bar_index,
+                     statEntry,
+                     "BE ✓ +" + currencySymbol + str.tostring(statRealizedCash, "#.##") +
+                     " | +" + str.tostring(statRealizedR, "#.##") + "R",
+                     style=label.style_label_left,
+                     color=color.new(color.gray, 20),
+                     textcolor=color.white,
+                     size=size.tiny)
+
+            statTradeActive := false
+            statDirection := 0
+            statEntry := na
+            statSL := na
+            statTP := na
+            statRisk := na
+            statRR := na
+            statEntryBar := na
+            statPartialTaken := false
+            statPartialPrice := na
+            statRealizedR := 0.0
+            statRealizedCash := 0.0
+
+//-----------------------------------------------------------------------------
+// Statistics
+//-----------------------------------------------------------------------------
+int closedTrades = wins + losses
+float winRate = closedTrades > 0 ? wins * 100.0 / closedTrades : na
+float avgPlannedRR = totalEntered > 0 ? sumPlannedRR / totalEntered : na
+float netProfit = grossProfit - grossLoss
+float netR = grossProfitR - grossLossR
+float profitFactor = grossLoss > 0 ? grossProfit / grossLoss : na
+
+//-----------------------------------------------------------------------------
+// Visual signals
+//-----------------------------------------------------------------------------
+plot(useTrendFilter ? ema : na, "EMA Filter", color=color.new(color.orange, 30))
+
+plotshape(
+     buySignal,
+     title="BUY Signal",
+     text="BUY",
+     style=shape.labelup,
+     location=location.belowbar,
+     color=color.new(color.green, 0),
+     textcolor=color.white,
+     size=size.tiny)
+
+plotshape(
+     sellSignal,
+     title="SELL Signal",
+     text="SELL",
+     style=shape.labeldown,
+     location=location.abovebar,
+     color=color.new(color.red, 0),
+     textcolor=color.white,
+     size=size.tiny)
+
+// Small markers show historical limit fills when the LIMIT model is selected.
+plotshape(
+     statsEntryModel == "Limit Orders" and buyLimitFill,
+     title="BUY LIMIT Filled",
+     text="BL",
+     style=shape.triangleup,
+     location=location.belowbar,
+     color=color.new(color.aqua, 0),
+     textcolor=color.black,
+     size=size.tiny)
+
+plotshape(
+     statsEntryModel == "Limit Orders" and sellLimitFill,
+     title="SELL LIMIT Filled",
+     text="SL",
+     style=shape.triangledown,
+     location=location.abovebar,
+     color=color.new(color.orange, 0),
+     textcolor=color.black,
+     size=size.tiny)
+
+//-----------------------------------------------------------------------------
+// Alerts
+//-----------------------------------------------------------------------------
+alertcondition(buySignal, "Key Zone BUY", "BUY: HTF support key-zone rejection confirmed.")
+alertcondition(sellSignal, "Key Zone SELL", "SELL: HTF resistance key-zone rejection confirmed.")
+alertcondition(buyLimitFill, "BUY LIMIT Filled", "BUY LIMIT: price touched the qualified support-zone limit.")
+alertcondition(sellLimitFill, "SELL LIMIT Filled", "SELL LIMIT: price touched the qualified resistance-zone limit.")
+alertcondition(partialBEEvent, "Close 50% + Move SL to BE", "Trade reached the selected $5-$10 partial target: close 50% and move the remaining stop to breakeven.")
+alertcondition(finalTPEvent, "Final TP Hit", "The remaining 50% reached the final 1:2 TP.")
+alertcondition(finalSLEvent, "Full SL Hit", "The trade hit the original stop before partial profit.")
+alertcondition(breakevenExitEvent, "Runner Breakeven Exit", "After taking 50% profit, the remaining 50% returned to breakeven.")
+
+//-----------------------------------------------------------------------------
+// Dashboard — compact mobile/desktop layout
+// Same statistics/data, arranged into two key/value pairs per row.
+//-----------------------------------------------------------------------------
+var table dash = table.new(position.top_right, 4, 15, border_width=0, frame_width=0)
+
+f_fmtPrice(float v) =>
+    na(v) ? "—" : str.tostring(v, format.mintick)
+
+f_fmtNumber(float v) =>
+    na(v) ? "—" : str.tostring(v, "#.##")
+
+f_fmtMoney(float v) =>
+    currencySymbol + str.tostring(v, "#.##")
+
+if barstate.islast and showDashboard
+    int qRes = f_countQualified(resTouches)
+    int qSup = f_countQualified(supTouches)
+
+    string activeText = not statTradeActive ? "NONE" : statDirection == 1 ? "LONG" : "SHORT"
+    color activeColor = not statTradeActive ? color.silver : statDirection == 1 ? color.lime : color.red
+    string manageText = statTradeActive ? (statPartialTaken ? "50% / BE" : "WAIT") : "—"
+
+    color headBg = color.new(color.black, 5)
+    color cellBg = color.new(color.black, 55)
+    color keyCol = color.silver
+
+    // Header
+    table.cell(dash, 0, 0, "KAI S+", text_color=color.white, bgcolor=headBg, text_size=size.small)
+    table.cell(dash, 1, 0, "STATS", text_color=color.white, bgcolor=headBg, text_size=size.small)
+    table.cell(dash, 2, 0, "LIVE", text_color=color.white, bgcolor=headBg, text_size=size.small)
+    table.cell(dash, 3, 0, signalMode + (includeBreakoutSignals ? "+BO" : ""), text_color=color.white, bgcolor=headBg, text_size=size.tiny)
+
+    // Row 1
+    table.cell(dash, 0, 1, "TF", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 1, zoneTF + "/" + entryTF, text_color=color.white, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 1, "Zones", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 1, str.tostring(qSup) + "/" + str.tostring(qRes), text_color=color.white, bgcolor=cellBg, text_size=size.tiny)
+
+    // Row 2
+    table.cell(dash, 0, 2, "BUY Lmt", text_color=color.aqua, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 2, f_fmtPrice(buyLimitPrice), text_color=color.aqua, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 2, "SELL Lmt", text_color=color.orange, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 2, f_fmtPrice(sellLimitPrice), text_color=color.orange, bgcolor=cellBg, text_size=size.tiny)
+
+    // Row 3
+    table.cell(dash, 0, 3, "Model", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 3, statsEntryModel == "Confirmation Signals" ? "Signals" : "Limits", text_color=color.white, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 3, "Trade", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 3, activeText, text_color=activeColor, bgcolor=cellBg, text_size=size.tiny)
+
+    // Row 4
+    table.cell(dash, 0, 4, "RR", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 4, statTradeActive ? "1:" + f_fmtNumber(statRR) : f_fmtNumber(lastClosedRR) + "R", text_color=color.white, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 4, "Closed", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 4, str.tostring(closedTrades), text_color=color.white, bgcolor=cellBg, text_size=size.tiny)
+
+    // Row 5
+    table.cell(dash, 0, 5, "W/L", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 5, str.tostring(wins) + "/" + str.tostring(losses), text_color=color.white, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 5, "Win%", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 5, na(winRate) ? "—" : str.tostring(winRate, "#.#") + "%", text_color=na(winRate) ? color.silver : winRate >= 50 ? color.lime : color.orange, bgcolor=cellBg, text_size=size.tiny)
+
+    // Row 6
+    table.cell(dash, 0, 6, "Avg RR", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 6, na(avgPlannedRR) ? "—" : "1:" + str.tostring(avgPlannedRR, "#.##"), text_color=color.white, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 6, "PF", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 6, na(profitFactor) ? "—" : str.tostring(profitFactor, "#.##"), text_color=color.white, bgcolor=cellBg, text_size=size.tiny)
+
+    // Row 7
+    table.cell(dash, 0, 7, "Gross +", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 7, f_fmtMoney(grossProfit), text_color=color.lime, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 7, "Gross -", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 7, "-" + f_fmtMoney(grossLoss), text_color=color.red, bgcolor=cellBg, text_size=size.tiny)
+
+    // Row 8
+    table.cell(dash, 0, 8, "Net", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 8, f_fmtMoney(netProfit), text_color=netProfit >= 0 ? color.lime : color.red, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 8, "Net R", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 8, str.tostring(netR, "#.##") + "R", text_color=netR >= 0 ? color.lime : color.red, bgcolor=cellBg, text_size=size.tiny)
+
+    // Row 9
+    table.cell(dash, 0, 9, "SL Zone", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 9, "$" + str.tostring(zoneSLBuffer, "#.##"), text_color=color.orange, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 9, "Target", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 9, "1:" + str.tostring(targetRR, "#.##"), text_color=color.lime, bgcolor=cellBg, text_size=size.tiny)
+
+    // Row 10
+    table.cell(dash, 0, 10, "Entry", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 10, statTradeActive ? f_fmtPrice(statEntry) : "—", text_color=color.aqua, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 10, "SL", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 10, statTradeActive ? f_fmtPrice(statSL) : "—", text_color=color.red, bgcolor=cellBg, text_size=size.tiny)
+
+    // Row 11
+    table.cell(dash, 0, 11, "TP", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 11, statTradeActive ? f_fmtPrice(statTP) : "—", text_color=color.lime, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 11, "Partial", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 11, statTradeActive ? f_fmtPrice(statPartialPrice) : "—", text_color=color.aqua, bgcolor=cellBg, text_size=size.tiny)
+
+    // Row 12
+    table.cell(dash, 0, 12, "Buy TP", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 12, f_fmtPrice(buyLimitTP), text_color=color.lime, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 12, "Sell TP", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 12, f_fmtPrice(sellLimitTP), text_color=color.lime, bgcolor=cellBg, text_size=size.tiny)
+
+    // Row 13
+    table.cell(dash, 0, 13, "BE +50%", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 13, "$" + str.tostring(beTriggerUSD, "#.##"), text_color=color.aqua, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 13, "Manage", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 13, manageText, text_color=statPartialTaken ? color.lime : color.white, bgcolor=cellBg, text_size=size.tiny)
+
+    // Row 14
+    table.cell(dash, 0, 14, "P/BE", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 1, 14, str.tostring(partialsTaken) + "/" + str.tostring(breakevenExits), text_color=color.white, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 2, 14, "Mode", text_color=keyCol, bgcolor=cellBg, text_size=size.tiny)
+    table.cell(dash, 3, 14, signalMode + (includeBreakoutSignals ? "+BO" : ""), text_color=color.white, bgcolor=cellBg, text_size=size.tiny)
+
