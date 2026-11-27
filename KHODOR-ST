@@ -1,0 +1,584 @@
+//@version=6
+indicator("CSM Bollinger Fibonacci PRO", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
+// ==============================================================================
+// INPUTS
+// ==============================================================================
+grp_setup = "Setup Selection"
+setup_mode = input.string("CSM Fib (1H+15M)", "Active Setup", options=["CSM Fib (1H+15M)", "EMA Extreme", "Both"], group=grp_setup,
+     tooltip="CSM Fib: 1H+15M body-break setup with 3 fib entries.\nEMA Extreme: EMA5/EMA10 lows (or highs) outside the Bollinger band, fixed pip SL/TP.\nBoth: run the two setups side by side with separate stats.")
+enableCsm = setup_mode != "EMA Extreme"
+enableEma = setup_mode != "CSM Fib (1H+15M)"
+
+grp_bb = "Bollinger Bands"
+bb_len  = input.int(20, "BB Length", minval=2, group=grp_bb)
+bb_mult = input.float(2.0, "BB StdDev", minval=0.1, step=0.1, group=grp_bb)
+
+grp_ema = "EMAs"
+ema_len1 = input.int(5, "EMA 1 Length", group=grp_ema)
+ema_len2 = input.int(10, "EMA 2 Length", group=grp_ema)
+
+grp_vol = "Volume"
+vol_len = input.int(20, "Volume SMA Length", group=grp_vol)
+use_vol = input.bool(true, "Require 15M volume > volume SMA", group=grp_vol)
+min_vol = input.float(70.0, "CSM: Minimum candle volume (0 = off)", minval=0.0, step=1.0, group=grp_vol,
+     tooltip="CSM setup only. No BUY/SELL is marked unless the 15M breakout candle's volume is at least this value. Change it manually to suit your symbol/broker volume.")
+
+grp_tf = "Timeframes (signal needs BOTH to break the BB from the same side)"
+tf_primary = input.timeframe("60", "Primary Timeframe (1H)", group=grp_tf)
+tf_confirm = input.timeframe("15", "Confirmation Timeframe (15M)", group=grp_tf)
+h_mode = input.string("Same 1H candle, at its close", "1H Candle Check", options=["Same 1H candle, at its close", "Last closed 1H candle", "Current 1H candle (live)"], group=grp_tf,
+     tooltip="Same 1H candle, at its close: the 15M candle must be the LAST 15M candle of the hour, and that 1H candle (closing at the same moment) must break the band with its body.\nLast closed 1H candle: uses the previous completed hour (lags by up to an hour).\nCurrent 1H candle (live): the still-forming 1H candle counts (can differ between live and history).")
+show_debug = input.bool(true, "Debug: show why a band-breaking 15M candle was NOT marked", group=grp_tf,
+     tooltip="Small grey tags above candles that closed outside the 15M band but got no signal: BODY = body rule, VOL = volume filter, 1H = 1H rule, REPEAT = signal already active.")
+body_pct = input.float(50.0, "Min % of candle BODY beyond the band (1H & 15M)", minval=1.0, maxval=100.0, step=5.0, group=grp_tf,
+     tooltip="Both the 1H and the 15M candle must be fully CLOSED, close beyond the band, AND at least this % of their open-to-close body must sit outside the band. Wick-only pokes are rejected. 100 = whole body outside the band.")
+
+grp_fib = "Fib Zone / SL / TP"
+extend_bars       = input.int(30, "Line/Box Extend (bars)", group=grp_fib)
+show_fib          = input.bool(true, "Show Zone/SL/TP", group=grp_fib)
+show_signal_label = input.bool(true, "Show BUY/SELL Label on Signal Candle", group=grp_fib)
+
+grp_stats = "Entries / Stats / Trade Simulation"
+entry1       = input.float(0.559, "Entry 1 (fib level)", minval=0.05, maxval=1.0, step=0.001, group=grp_stats)
+entry2       = input.float(0.5, "Entry 2 (fib level)", minval=0.05, maxval=1.0, step=0.001, group=grp_stats)
+entry3       = input.float(0.618, "Entry 3 (fib level)", minval=0.05, maxval=1.0, step=0.001, group=grp_stats)
+tp_target    = input.string("TP1 (1.0)", "Take-Profit Used For Stats", options=["TP1 (1.0)", "TP2 (1.272)", "TP3 (1.414)", "TP4 (1.618)", "TP (1.786)", "TP5 (2.0)", "TP6 (2.618)"], group=grp_stats)
+entry_expiry = input.int(30, "Cancel Unfilled Entries After (bars)", minval=1, group=grp_stats)
+show_dash    = input.bool(true, "Show Dashboard", group=grp_stats)
+dash_pos     = input.string(position.top_right, "Dashboard Position", options=[position.top_right, position.top_left, position.bottom_right, position.bottom_left], group=grp_stats)
+
+grp_emax = "EMA Extreme Setup"
+ema_sl_pips     = input.float(50.0, "Stop Loss (pips)", minval=1.0, group=grp_emax)
+ema_tp_pips     = input.float(100.0, "Take Profit (pips)", minval=1.0, group=grp_emax)
+pip_size        = input.float(0.1, "Pip size (price units)", minval=0.00001, step=0.01, group=grp_emax,
+     tooltip="XAUUSD: 0.1 -> 50 pips = $5 and 100 pips = $10.\nForex 5-digit pairs: 0.0001 (JPY pairs: 0.01).")
+show_ema_levels = input.bool(true, "Show EMA setup Entry/SL/TP lines", group=grp_emax)
+
+// ==============================================================================
+// HELPERS (top-level)
+// ==============================================================================
+f_mtf() =>
+    [mid, up, lo] = ta.bb(close, bb_len, bb_mult)
+    [open, close, volume, ta.sma(volume, vol_len), up, lo]
+
+f_mtf_prev() =>
+    [mid, up, lo] = ta.bb(close, bb_len, bb_mult)
+    vs = ta.sma(volume, vol_len)
+    [open[1], close[1], volume[1], vs[1], up[1], lo[1]]
+
+// % of the candle body (open->close) that lies beyond the band; 0 if it does not close beyond it
+f_bodyBull(o, c, band) =>
+    body = math.abs(c - o)
+    c > o and c > band and body > 0 ? (c - math.max(o, band)) / body * 100.0 : 0.0
+
+f_bodyBear(o, c, band) =>
+    body = math.abs(c - o)
+    c < o and c < band and body > 0 ? (math.min(o, band) - c) / body * 100.0 : 0.0
+
+f_tpFactor(s) =>
+    switch s
+        "TP1 (1.0)"   => 1.0
+        "TP2 (1.272)" => 1.272
+        "TP3 (1.414)" => 1.414
+        "TP4 (1.618)" => 1.618
+        "TP (1.786)"  => 1.786
+        "TP5 (2.0)"   => 2.0
+        "TP6 (2.618)" => 2.618
+        => 1.0
+
+f_row(tbl, r, lbl, val, c) =>
+    table.cell(tbl, 0, r, lbl, text_color=color.new(color.white, 15), text_halign=text.align_left, text_size=size.small, bgcolor=color.new(#11151c, 0))
+    table.cell(tbl, 1, r, val, text_color=c, text_halign=text.align_right, text_size=size.small, bgcolor=color.new(#11151c, 0))
+
+type Stats
+    int   nBuy      = 0
+    int   nSell     = 0
+    int   wins      = 0
+    int   losses    = 0
+    int   buyW      = 0
+    int   buyL      = 0
+    int   sellW     = 0
+    int   sellL     = 0
+    int   cancelled = 0
+    int   filled    = 0
+    int   curLoss   = 0
+    int   maxLoss   = 0
+    float gProfit   = 0.0
+    float gLoss     = 0.0
+    float totalR    = 0.0
+
+// records one closed trade into a Stats object; returns true for a win
+f_record(Stats s, float pnl, float rk, bool isBuy) =>
+    bool isWin = pnl > 0
+    if isWin
+        s.wins := s.wins + 1
+        s.gProfit := s.gProfit + pnl
+        s.curLoss := 0
+        if isBuy
+            s.buyW := s.buyW + 1
+        else
+            s.sellW := s.sellW + 1
+    else
+        s.losses := s.losses + 1
+        s.gLoss := s.gLoss - pnl
+        s.curLoss := s.curLoss + 1
+        s.maxLoss := math.max(s.maxLoss, s.curLoss)
+        if isBuy
+            s.buyL := s.buyL + 1
+        else
+            s.sellL := s.sellL + 1
+    s.totalR := s.totalR + (rk > 0 ? pnl / rk : 0.0)
+    isWin
+
+f_cell(tbl, int col, int r, string txt, color c) =>
+    table.cell(tbl, col, r, txt, text_color=c, text_halign=text.align_right, text_size=size.small, bgcolor=color.new(#11151c, 0))
+    true
+
+// writes one dashboard column (rows 2..20) for a setup
+f_col(tbl, int col, Stats s, bool on, string status, string cfg) =>
+    if not on
+        f_cell(tbl, col, 2, "OFF", color.gray)
+        for r = 3 to 20
+            f_cell(tbl, col, r, "-", color.gray)
+    else
+        int total = s.wins + s.losses
+        float winRate = total > 0 ? s.wins * 100.0 / total : 0.0
+        float net = s.gProfit - s.gLoss
+        float avgWin = s.wins > 0 ? s.gProfit / s.wins : 0.0
+        float avgLoss = s.losses > 0 ? s.gLoss / s.losses : 0.0
+        float expR = total > 0 ? s.totalR / total : 0.0
+        string pfTxt = s.gLoss > 0 ? str.tostring(s.gProfit / s.gLoss, "#.##") : (s.gProfit > 0 ? "∞" : "-")
+        f_cell(tbl, col, 2,  str.tostring(s.nBuy) + " / " + str.tostring(s.nSell), color.white)
+        f_cell(tbl, col, 3,  str.tostring(total), color.white)
+        f_cell(tbl, col, 4,  str.tostring(s.wins) + " / " + str.tostring(s.losses), color.white)
+        f_cell(tbl, col, 5,  str.tostring(winRate, "#.#") + "%", winRate >= 50 ? color.lime : color.red)
+        f_cell(tbl, col, 6,  "+" + str.tostring(s.gProfit, "#.##"), color.lime)
+        f_cell(tbl, col, 7,  "-" + str.tostring(s.gLoss, "#.##"), color.red)
+        f_cell(tbl, col, 8,  (net >= 0 ? "+" : "") + str.tostring(net, "#.##"), net >= 0 ? color.lime : color.red)
+        f_cell(tbl, col, 9,  pfTxt, s.gLoss > 0 and s.gProfit / s.gLoss >= 1 ? color.lime : color.orange)
+        f_cell(tbl, col, 10, str.tostring(avgWin, "#.##"), color.lime)
+        f_cell(tbl, col, 11, str.tostring(avgLoss, "#.##"), color.red)
+        f_cell(tbl, col, 12, str.tostring(expR, "#.##"), expR >= 0 ? color.lime : color.red)
+        f_cell(tbl, col, 13, str.tostring(s.totalR, "#.##"), s.totalR >= 0 ? color.lime : color.red)
+        f_cell(tbl, col, 14, str.tostring(s.maxLoss), color.white)
+        f_cell(tbl, col, 15, str.tostring(s.buyW) + " / " + str.tostring(s.buyL), color.white)
+        f_cell(tbl, col, 16, str.tostring(s.sellW) + " / " + str.tostring(s.sellL), color.white)
+        f_cell(tbl, col, 17, str.tostring(s.filled), color.white)
+        f_cell(tbl, col, 18, str.tostring(s.cancelled), color.gray)
+        f_cell(tbl, col, 19, status, color.yellow)
+        f_cell(tbl, col, 20, cfg, color.gray)
+    true
+
+// ==============================================================================
+// CORE CALCS
+// ==============================================================================
+ema_high5  = ta.ema(high, ema_len1)
+ema_high10 = ta.ema(high, ema_len2)
+ema_low5   = ta.ema(low, ema_len1)
+ema_low10  = ta.ema(low, ema_len2)
+[bb_mid, bb_upper, bb_lower] = ta.bb(close, bb_len, bb_mult)
+
+// ==============================================================================
+// ENGINE 1: 1H + 15M MUST CLOSE WITH THE BODY BEYOND THE BOLLINGER, SAME SIDE
+// ==============================================================================
+[o15, c15, v15, vs15, u15, l15] = request.security(syminfo.tickerid, tf_confirm, f_mtf(), barmerge.gaps_off, barmerge.lookahead_off)
+// 1H candle = last fully CLOSED 1H candle (no repaint); 15M candle must also be closed (barstate.isconfirmed)
+[o1s, c1s, v1s, vs1s, u1s, l1s] = request.security(syminfo.tickerid, tf_primary, f_mtf_prev(), barmerge.gaps_off, barmerge.lookahead_on)
+[o1l, c1l, v1l, vs1l, u1l, l1l] = request.security(syminfo.tickerid, tf_primary, f_mtf(), barmerge.gaps_off, barmerge.lookahead_off)
+
+bool useClosed = h_mode == "Last closed 1H candle"
+float h_o = useClosed ? o1s : o1l
+float h_c = useClosed ? c1s : c1l
+float h_u = useClosed ? u1s : u1l
+float h_l = useClosed ? l1s : l1l
+// this 15M bar is the last one inside its 1H candle (both candles close together)
+bool hourEnd = time_close == time_close(tf_primary)
+bool hourOk  = h_mode == "Same 1H candle, at its close" ? hourEnd : true
+
+bull15 = f_bodyBull(o15, c15, u15) >= body_pct and (not use_vol or v15 > vs15) and v15 >= min_vol
+bear15 = f_bodyBear(o15, c15, l15) >= body_pct and (not use_vol or v15 > vs15) and v15 >= min_vol
+bull1h = hourOk and f_bodyBull(h_o, h_c, h_u) >= body_pct
+bear1h = hourOk and f_bodyBear(h_o, h_c, h_l) >= body_pct
+
+rawBull = bull15 and bull1h
+rawBear = bear15 and bear1h
+
+// Mark only on the first confirmed bar where both timeframes agree
+buySignal  = enableCsm and rawBull and not rawBull[1] and barstate.isconfirmed
+sellSignal = enableCsm and rawBear and not rawBear[1] and barstate.isconfirmed
+
+// DEBUG: 15M candles that closed outside the band but were not marked, and why
+side15Bull = c15 > u15
+side15Bear = c15 < l15
+dbgCand  = show_debug and enableCsm and barstate.isconfirmed and (side15Bull or side15Bear) and not (buySignal or sellSignal)
+dbgBody  = dbgCand and (side15Bull ? f_bodyBull(o15, c15, u15) < body_pct : f_bodyBear(o15, c15, l15) < body_pct)
+dbgVol   = dbgCand and not dbgBody and ((use_vol and v15 <= vs15) or v15 < min_vol)
+dbg1H    = dbgCand and not dbgBody and not dbgVol and (side15Bull ? not bull1h : not bear1h)
+dbgRep   = dbgCand and not dbgBody and not dbgVol and not dbg1H
+
+// ==============================================================================
+// SETUP 2 CONDITIONS: EMA EXTREME (both EMAs outside the Bollinger band)
+// ==============================================================================
+emaBelow = ema_low5 < bb_lower and ema_low10 < bb_lower
+emaAbove = ema_high5 > bb_upper and ema_high10 > bb_upper
+
+// ==============================================================================
+// ENGINE 3: SIGNAL CANDLE FIB LEVELS (0 = SL, 3 limit entries, TP1-TP6)
+// ==============================================================================
+var float sigHigh  = float(na)
+var float sigLow   = float(na)
+var int   sigBar  = int(na)
+var bool  sigIsBuy = false
+var bool  hasSignal = false
+var bool  tp4Hit = false
+
+// f=0 is the far anchor (SL), f=1 is the breakout extreme; f>1 extrapolates beyond it
+fibPrice(f) =>
+    sigIsBuy ? sigLow + (sigHigh - sigLow) * f : sigHigh - (sigHigh - sigLow) * f
+
+tp_factor = f_tpFactor(tp_target)
+
+// ------------------------------------------------------------------------------
+// TRADE SIMULATION: 3 limit entries (one leg each), shared SL at fib 0 and shared TP.
+// Every leg is counted as its own trade of equal size.
+// leg state: 0 = flat, 1 = pending, 2 = active
+// ------------------------------------------------------------------------------
+var array<float> legEntry = array.new<float>(3, float(na))
+var array<int>   legState = array.new<int>(3, 0)
+var int   tBars = 0
+var bool  tBuy  = false
+var float tSL   = float(na)
+var float tTP   = float(na)
+
+var Stats stCsm = Stats.new()
+var Stats stEma = Stats.new()
+
+closePnl   = array.new<float>(3, float(na))
+closeRisk  = array.new<float>(3, float(na))
+bool closeIsBuy = false
+
+// 1) manage existing legs with the current bar
+bool anyPend = false
+for i = 0 to 2
+    if array.get(legState, i) == 1
+        anyPend := true
+if anyPend
+    tBars += 1
+
+for i = 0 to 2
+    int   legSt = array.get(legState, i)
+    float legEp = array.get(legEntry, i)
+    bool  justFilled = false
+    if legSt == 1
+        bool filledNow = tBuy ? low <= legEp : high >= legEp
+        if filledNow
+            legSt := 2
+            justFilled := true
+            array.set(legState, i, 2)
+            stCsm.filled := stCsm.filled + 1
+        else if (tBuy ? high >= tTP : low <= tTP) or tBars >= entry_expiry
+            array.set(legState, i, 0)
+            stCsm.cancelled := stCsm.cancelled + 1
+    if legSt == 2
+        bool slHit = tBuy ? low <= tSL : high >= tSL
+        bool tpHit = not justFilled and (tBuy ? high >= tTP : low <= tTP)   // conservative: no TP on the fill bar
+        if slHit   // if both are touched in one bar, assume the worst (SL first)
+            array.set(closePnl, i, tBuy ? tSL - legEp : legEp - tSL)
+            array.set(closeRisk, i, math.abs(legEp - tSL))
+            array.set(legState, i, 0)
+            closeIsBuy := tBuy
+        else if tpHit
+            array.set(closePnl, i, tBuy ? tTP - legEp : legEp - tTP)
+            array.set(closeRisk, i, math.abs(legEp - tSL))
+            array.set(legState, i, 0)
+            closeIsBuy := tBuy
+
+// 2) new signal: close open legs at market, cancel pending ones, set up the new levels
+if buySignal or sellSignal
+    for i = 0 to 2
+        int   legSt = array.get(legState, i)
+        float legEp = array.get(legEntry, i)
+        if legSt == 2
+            array.set(closePnl, i, tBuy ? close - legEp : legEp - close)
+            array.set(closeRisk, i, math.abs(legEp - tSL))
+            closeIsBuy := tBuy
+        else if legSt == 1
+            stCsm.cancelled := stCsm.cancelled + 1
+        array.set(legState, i, 0)
+
+    sigHigh   := high
+    sigLow    := low
+    sigBar    := bar_index
+    sigIsBuy  := buySignal
+    hasSignal := true
+    tp4Hit    := false
+
+    if buySignal
+        stCsm.nBuy := stCsm.nBuy + 1
+    else
+        stCsm.nSell := stCsm.nSell + 1
+
+    tBuy := sigIsBuy
+    tSL  := fibPrice(0.0)
+    tTP  := fibPrice(tp_factor)
+    array.set(legEntry, 0, fibPrice(entry1))
+    array.set(legEntry, 1, fibPrice(entry2))
+    array.set(legEntry, 2, fibPrice(entry3))
+    for i = 0 to 2
+        array.set(legState, i, 1)
+    tBars := 0
+
+// 3) stats
+bool winEvt  = false
+bool lossEvt = false
+for i = 0 to 2
+    float pnl = array.get(closePnl, i)
+    if not na(pnl)
+        bool w = f_record(stCsm, pnl, array.get(closeRisk, i), closeIsBuy)
+        if w
+            winEvt := true
+        else
+            lossEvt := true
+
+// ------------------------------------------------------------------------------
+// FIB LEVELS + DRAWINGS
+// ------------------------------------------------------------------------------
+e1Price = fibPrice(entry1)
+e2Price = fibPrice(entry2)
+e3Price = fibPrice(entry3)
+zoneTop = fibPrice(math.max(entry1, math.max(entry2, entry3)))
+zoneBot = fibPrice(math.min(entry1, math.min(entry2, entry3)))
+slPrice = fibPrice(0.0)
+
+tp1  = fibPrice(1.0)
+tp2  = fibPrice(1.272)
+tp3  = fibPrice(1.414)
+tp4  = fibPrice(1.618)
+tp4b = fibPrice(1.786)
+tp5  = fibPrice(2.0)
+tp6  = fibPrice(2.618)
+
+bool tp4JustHit = false
+if hasSignal and not tp4Hit
+    hitNow = sigIsBuy ? high >= tp4 : low <= tp4
+    if hitNow
+        tp4Hit := true
+        tp4JustHit := true
+
+var box   zoneBox  = na
+var line  slLine   = na
+var line  e1Line   = na
+var line  e2Line   = na
+var line  e3Line   = na
+var line  tp1Line  = na
+var line  tp2Line  = na
+var line  tp3Line  = na
+var line  tp4Line  = na
+var line  tp4bLine = na
+var line  tp5Line  = na
+var line  tp6Line  = na
+var label slLabel   = na
+var label tp1Label  = na
+var label tp2Label  = na
+var label tp3Label  = na
+var label tp4Label  = na
+var label tp4bLabel = na
+var label tp5Label  = na
+var label tp6Label  = na
+var label e1Label   = na
+var label e2Label   = na
+var label e3Label   = na
+var label sigLabel  = na
+
+if show_fib and (buySignal or sellSignal or tp4JustHit)
+    boxColor    = sigIsBuy ? color.new(color.green, 80) : color.new(color.red, 80)
+    borderColor = sigIsBuy ? color.green : color.red
+    startBar    = sigBar
+    endBar      = bar_index + extend_bars
+
+    box.delete(zoneBox)
+    zoneBox := box.new(startBar, zoneTop, endBar, zoneBot, border_color=borderColor, bgcolor=boxColor, border_width=1)
+
+    line.delete(e1Line)
+    e1Line := line.new(startBar, e1Price, endBar, e1Price, color=color.new(borderColor, 20), width=1, style=line.style_dashed)
+    line.delete(e2Line)
+    e2Line := line.new(startBar, e2Price, endBar, e2Price, color=color.new(borderColor, 20), width=1, style=line.style_dashed)
+    line.delete(e3Line)
+    e3Line := line.new(startBar, e3Price, endBar, e3Price, color=color.new(borderColor, 20), width=1, style=line.style_dashed)
+
+    line.delete(slLine)
+    slLine := line.new(startBar, slPrice, endBar, slPrice, color=color.red, width=2, style=line.style_solid)
+
+    line.delete(tp1Line)
+    tp1Line := line.new(startBar, tp1, endBar, tp1, color=color.lime, width=1, style=line.style_solid)
+    line.delete(tp2Line)
+    tp2Line := line.new(startBar, tp2, endBar, tp2, color=color.lime, width=1, style=line.style_solid)
+    line.delete(tp3Line)
+    tp3Line := line.new(startBar, tp3, endBar, tp3, color=color.lime, width=1, style=line.style_solid)
+    line.delete(tp4Line)
+    tp4Line := line.new(startBar, tp4, endBar, tp4, color=tp4Hit ? color.gray : color.lime, width=1, style=tp4Hit ? line.style_dotted : line.style_solid)
+    line.delete(tp4bLine)
+    tp4bLine := line.new(startBar, tp4b, endBar, tp4b, color=color.lime, width=1, style=line.style_solid)
+    line.delete(tp5Line)
+    tp5Line := line.new(startBar, tp5, endBar, tp5, color=color.lime, width=1, style=line.style_solid)
+    line.delete(tp6Line)
+    tp6Line := line.new(startBar, tp6, endBar, tp6, color=color.lime, width=1, style=line.style_solid)
+
+    label.delete(e1Label)
+    e1Label := label.new(endBar, e1Price, "ENTRY 1 (" + str.tostring(entry1) + ")  " + str.tostring(e1Price, format.mintick), style=label.style_none, textcolor=borderColor, size=size.small)
+    label.delete(e2Label)
+    e2Label := label.new(endBar, e2Price, "ENTRY 2 (" + str.tostring(entry2) + ")  " + str.tostring(e2Price, format.mintick), style=label.style_none, textcolor=borderColor, size=size.small)
+    label.delete(e3Label)
+    e3Label := label.new(endBar, e3Price, "ENTRY 3 (" + str.tostring(entry3) + ")  " + str.tostring(e3Price, format.mintick), style=label.style_none, textcolor=borderColor, size=size.small)
+
+    label.delete(slLabel)
+    slLabel := label.new(endBar, slPrice, "SL (0)  " + str.tostring(slPrice, format.mintick), style=label.style_none, textcolor=color.red, size=size.small)
+
+    label.delete(tp1Label)
+    tp1Label := label.new(endBar, tp1, "TP1 (1.0)  " + str.tostring(tp1, format.mintick), style=label.style_none, textcolor=color.lime, size=size.small)
+    label.delete(tp2Label)
+    tp2Label := label.new(endBar, tp2, "TP2 (1.272)  " + str.tostring(tp2, format.mintick), style=label.style_none, textcolor=color.lime, size=size.small)
+    label.delete(tp3Label)
+    tp3Label := label.new(endBar, tp3, "TP3 (1.414)  " + str.tostring(tp3, format.mintick), style=label.style_none, textcolor=color.lime, size=size.small)
+    label.delete(tp4Label)
+    tp4Label := label.new(endBar, tp4, (tp4Hit ? "TP4 (1.618) ✓ HIT  " : "TP4 (1.618)  ") + str.tostring(tp4, format.mintick), style=label.style_none, textcolor=tp4Hit ? color.gray : color.lime, size=size.small)
+    label.delete(tp4bLabel)
+    tp4bLabel := label.new(endBar, tp4b, "TP (1.786)  " + str.tostring(tp4b, format.mintick), style=label.style_none, textcolor=color.lime, size=size.small)
+    label.delete(tp5Label)
+    tp5Label := label.new(endBar, tp5, "TP5 (2.0)  " + str.tostring(tp5, format.mintick), style=label.style_none, textcolor=color.lime, size=size.small)
+    label.delete(tp6Label)
+    tp6Label := label.new(endBar, tp6, "TP6 (2.618)  " + str.tostring(tp6, format.mintick), style=label.style_none, textcolor=color.lime, size=size.small)
+
+    if show_signal_label and (buySignal or sellSignal)
+        label.delete(sigLabel)
+        sigLabel := label.new(bar_index, sigIsBuy ? low : high, sigIsBuy ? "BUY" : "SELL",
+             style=sigIsBuy ? label.style_label_up : label.style_label_down,
+             color=sigIsBuy ? color.green : color.red, textcolor=color.white, size=size.small,
+             yloc=sigIsBuy ? yloc.belowbar : yloc.abovebar)
+
+// ==============================================================================
+// SETUP 2: EMA EXTREME  (market entry on close, fixed pip SL / TP)
+//   EMA5 low + EMA10 low both below the lower BB  -> BUY
+//   EMA5 high + EMA10 high both above the upper BB -> SELL
+// ==============================================================================
+var int   eState = 0
+var bool  eBuy   = false
+var float eEntry = float(na)
+var float eSL    = float(na)
+var float eTP    = float(na)
+
+slDist = ema_sl_pips * pip_size
+tpDist = ema_tp_pips * pip_size
+
+// manage the open trade (SL first if both are touched in one bar)
+float pnlE = na
+if eState == 1
+    bool slHitE = eBuy ? low <= eSL : high >= eSL
+    bool tpHitE = eBuy ? high >= eTP : low <= eTP
+    if slHitE
+        pnlE := eBuy ? eSL - eEntry : eEntry - eSL
+        eState := 0
+    else if tpHitE
+        pnlE := eBuy ? eTP - eEntry : eEntry - eTP
+        eState := 0
+if not na(pnlE)
+    bool wE = f_record(stEma, pnlE, slDist, eBuy)
+    if wE
+        winEvt := true
+    else
+        lossEvt := true
+
+// first confirmed bar of the extreme, only while flat
+emaBuySig  = enableEma and eState == 0 and emaBelow and not emaBelow[1] and barstate.isconfirmed
+emaSellSig = enableEma and eState == 0 and emaAbove and not emaAbove[1] and barstate.isconfirmed
+
+var line  eEntryLine = na
+var line  eSLLine    = na
+var line  eTPLine    = na
+var label eEntryLbl  = na
+var label eSLLbl     = na
+var label eTPLbl     = na
+var label eSigLbl    = na
+
+if emaBuySig or emaSellSig
+    eBuy   := emaBuySig
+    eEntry := close
+    eSL    := emaBuySig ? close - slDist : close + slDist
+    eTP    := emaBuySig ? close + tpDist : close - tpDist
+    eState := 1
+    stEma.filled := stEma.filled + 1
+    if emaBuySig
+        stEma.nBuy := stEma.nBuy + 1
+    else
+        stEma.nSell := stEma.nSell + 1
+
+    if show_ema_levels
+        int eEnd = bar_index + extend_bars
+        line.delete(eEntryLine)
+        eEntryLine := line.new(bar_index, eEntry, eEnd, eEntry, color=color.yellow, width=1, style=line.style_dashed)
+        line.delete(eSLLine)
+        eSLLine := line.new(bar_index, eSL, eEnd, eSL, color=color.red, width=2, style=line.style_solid)
+        line.delete(eTPLine)
+        eTPLine := line.new(bar_index, eTP, eEnd, eTP, color=color.lime, width=2, style=line.style_solid)
+        label.delete(eEntryLbl)
+        eEntryLbl := label.new(eEnd, eEntry, "EMA ENTRY  " + str.tostring(eEntry, format.mintick), style=label.style_none, textcolor=color.yellow, size=size.small)
+        label.delete(eSLLbl)
+        eSLLbl := label.new(eEnd, eSL, "SL (" + str.tostring(ema_sl_pips, "#.##") + " pips)  " + str.tostring(eSL, format.mintick), style=label.style_none, textcolor=color.red, size=size.small)
+        label.delete(eTPLbl)
+        eTPLbl := label.new(eEnd, eTP, "TP (" + str.tostring(ema_tp_pips, "#.##") + " pips)  " + str.tostring(eTP, format.mintick), style=label.style_none, textcolor=color.lime, size=size.small)
+    label.delete(eSigLbl)
+    eSigLbl := label.new(bar_index, emaBuySig ? low : high, emaBuySig ? "EMA BUY" : "EMA SELL",
+         style=emaBuySig ? label.style_label_up : label.style_label_down,
+         color=emaBuySig ? color.teal : color.maroon, textcolor=color.white, size=size.small,
+         yloc=emaBuySig ? yloc.belowbar : yloc.abovebar)
+
+// ==============================================================================
+// DASHBOARD  (one column per setup, disabled setup shows OFF)
+// ==============================================================================
+var table dash = table.new(dash_pos, 3, 21, bgcolor=color.new(#11151c, 0), border_color=color.new(color.gray, 60), border_width=1, frame_color=color.new(color.gray, 40), frame_width=1)
+
+if show_dash and barstate.islast
+    int nPend = 0
+    int nAct  = 0
+    for i = 0 to 2
+        int st = array.get(legState, i)
+        if st == 1
+            nPend += 1
+        else if st == 2
+            nAct += 1
+    string csmStatus = nPend + nAct == 0 ? "Flat" : (tBuy ? "BUY: " : "SELL: ") + str.tostring(nAct) + " active / " + str.tostring(nPend) + " pending"
+    string emaStatus = eState == 0 ? "Flat" : (eBuy ? "BUY @ " : "SELL @ ") + str.tostring(eEntry, format.mintick)
+    string csmCfg = str.tostring(entry1) + "/" + str.tostring(entry2) + "/" + str.tostring(entry3) + " | " + tp_target
+    string emaCfg = str.tostring(ema_sl_pips, "#.##") + "p SL / " + str.tostring(ema_tp_pips, "#.##") + "p TP"
+
+    table.cell(dash, 0, 0, "CSM BB FIB PRO — STATS", text_color=color.white, text_size=size.small, bgcolor=color.new(#1f2a3a, 0))
+    table.merge_cells(dash, 0, 0, 2, 0)
+    table.cell(dash, 0, 1, "Metric", text_color=color.white, text_halign=text.align_left, text_size=size.small, bgcolor=color.new(#1f2a3a, 0))
+    table.cell(dash, 1, 1, "CSM Fib (per leg)", text_color=color.white, text_halign=text.align_right, text_size=size.small, bgcolor=color.new(#1f2a3a, 0))
+    table.cell(dash, 2, 1, "EMA Extreme", text_color=color.white, text_halign=text.align_right, text_size=size.small, bgcolor=color.new(#1f2a3a, 0))
+
+    string[] labels = array.from("Signals (Buy / Sell)", "Closed Trades", "Wins / Losses", "Win Rate", "Gross Profit", "Gross Loss", "Net Profit", "Profit Factor", "Avg Win", "Avg Loss", "Expectancy (R)", "Net R", "Max Consec. Losses", "Buy  W / L", "Sell W / L", "Entries Filled", "Cancelled Entries", "Current Trade", "Config")
+    for i = 0 to array.size(labels) - 1
+        table.cell(dash, 0, 2 + i, array.get(labels, i), text_color=color.new(color.white, 15), text_halign=text.align_left, text_size=size.small, bgcolor=color.new(#11151c, 0))
+
+    f_col(dash, 1, stCsm, enableCsm, csmStatus, csmCfg)
+    f_col(dash, 2, stEma, enableEma, emaStatus, emaCfg)
+
+// ==============================================================================
+// PLOTS + ALERTS
+// ==============================================================================
+plot(bb_upper, "BB Upper", color=color.green)
+plot(bb_lower, "BB Lower", color=color.green)
+plot(ema_high5, "EMA High 5", color=color.new(color.red, 50))
+plot(ema_low5, "EMA Low 5", color=color.new(color.green, 50))
+plotshape(dbgBody, "Skipped: BODY", shape.labeldown, location.abovebar, color.new(color.gray, 40), size=size.tiny, text="BODY", textcolor=color.white)
+plotshape(dbgVol,  "Skipped: VOL",  shape.labeldown, location.abovebar, color.new(color.gray, 40), size=size.tiny, text="VOL",  textcolor=color.white)
+plotshape(dbg1H,   "Skipped: 1H",   shape.labeldown, location.abovebar, color.new(color.gray, 40), size=size.tiny, text="1H",   textcolor=color.white)
+plotshape(dbgRep,  "Skipped: REPEAT", shape.labeldown, location.abovebar, color.new(color.gray, 40), size=size.tiny, text="REPEAT", textcolor=color.white)
+plotshape(winEvt, "Trade Win", shape.triangleup, location.belowbar, color.lime, size=size.tiny, text="WIN")
+plotshape(lossEvt, "Trade Loss", shape.triangledown, location.abovebar, color.red, size=size.tiny, text="LOSS")
+
+alertcondition(buySignal, "CSM BUY", "CSM BUY: 1H + 15M both closed with the body above the upper Bollinger Band")
+alertcondition(emaBuySig, "EMA EXTREME BUY", "EMA EXTREME BUY: EMA5 low and EMA10 low are below the lower Bollinger Band")
+alertcondition(emaSellSig, "EMA EXTREME SELL", "EMA EXTREME SELL: EMA5 high and EMA10 high are above the upper Bollinger Band")
+alertcondition(sellSignal, "CSM SELL", "CSM SELL: 1H + 15M both closed with the body below the lower Bollinger Band")
