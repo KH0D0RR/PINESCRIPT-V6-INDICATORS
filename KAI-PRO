@@ -1,1 +1,1035 @@
+//@version=6
+// ============================================================================
+// KAI-PRO
+//
+// Same strategy and inputs. Added: "7. Interface" (PC / Mobile) - display only.
+// Original zone / entry / dashboard engine, plus ONE addition: a price-action
+// confirmation on the touch bar before the BUY / SELL LIMIT is taken
+// (group "6. Price action entry"). Set the mode to "Off" for the old behaviour.
+// Pip size is auto-detected per symbol (group 7); Manual keeps your input.
+// Entry mode "Proximal + Mid (2 entries)": entry 1 at first touch, entry 2 at the zone mid.
+// Price action timing (group 7): Live = instant, Bar close = old behaviour.
+// Dashboard: the day-by-day list is replaced by LAST TRADES (result + timeframe).
+// LIVE version: fills, TP1 partial, stops and the dashboard run on every tick.
+// FIX: TP1 / TP2 are taken LIVE the moment price touches them (a close-based stop
+//      can no longer cancel a target hit earlier in the same candle).
+//      SL still triggers on candle close (when "Stop triggers on candle close" is on).
+// CHART: position-tool shape ONLY on the active trade (green reward box, red risk box, BUY/SELL tag); removed when it closes.
+// CHART: no navy labels any more - only the green TP and pink SL labels remain.
+// CHART: the open trade has its own labels - TP1 / TP2 green, SL pink (removed when it closes).
+// DASHBOARD: HUD style (3 themes, P&L in $ / R / pips). Same data, TP1 marked DONE.
+// DASHBOARD: TP1 is marked DONE (green check) once it has been hit.
+// Alerts: use "Once Per Bar" (not "Once Per Bar Close") for live speed.
+// ============================================================================
+indicator("Kai-v1", shorttitle="KAI-PRO", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500, max_bars_back=500)
 
+// ---------------------------------------------------------------- INPUTS ----
+string G1 = "1. Zone detection"
+int   atrLen     = input.int(14, "ATR length", minval=1, group=G1)
+float impMult    = input.float(0.3, "Impulse candle body >= ATR x", minval=0.3, step=0.1, group=G1, tooltip="How strong the departure candle must be. Higher = fewer, stronger zones.")
+int   baseMax    = input.int(1, "Max base candles", minval=1, maxval=6, group=G1, tooltip="Number of small candles before the impulse that form the zone.")
+float baseRng    = input.float(0.9, "Base candle range <= ATR x", minval=0.1, step=0.1, group=G1)
+float maxZoneAtr = input.float(0.0, "Max zone height (ATR x, 0 = off)", minval=0.0, step=0.5, group=G1, tooltip="The reference indicator shows some very tall zones, so this is off by default.")
+bool  useVol     = input.bool(false, "Require above-average volume on impulse", group=G1, tooltip="Automatically bypassed when the data feed has no volume (common on some CFD/spot feeds).")
+int   volLen     = input.int(20, "Volume average length", minval=2, group=G1)
+float volMult    = input.float(1.2, "Volume >= average x", minval=0.5, step=0.1, group=G1)
+int   maxZones   = input.int(12, "Max zones kept", minval=2, maxval=40, group=G1)
+int   maxAge     = input.int(150, "Zone expires after (bars)", minval=50, group=G1)
+
+string G2 = "2. Entry and risk"
+string entryMode = input.string("Proximal + Mid (2 entries)", "Limit entry at", options=["Proximal", "Mid", "Proximal + Mid (2 entries)"], group=G2, tooltip="Proximal = the zone edge price reaches first (matches the ACTIVATED tag in the videos). Mid = 50% of the zone.\nProximal + Mid (2 entries) = entry 1 at the first touch of the zone edge, entry 2 at the 50% level of the same zone (only while entry 1 is still open and has not reached TP1). Both legs share the stop beyond the zone; each leg has its own R and targets and is counted as a trade.")
+bool  freshOnly  = input.bool(false, "First touch only", group=G2, tooltip="A zone can only give one signal (its first touch).")
+bool  requireRej = input.bool(true, "Require rejection close", group=G2, tooltip="Supply: the touching bar must close back below the entry. Demand: back above it.")
+float slBuf      = input.float(0.1, "Stop buffer beyond zone (ATR x)", minval=0.0, step=0.05, group=G2, tooltip="Unverified guess. In the videos the stop gap varies from a fraction of the zone height to more than the zone height.")
+bool  slOnClose  = input.bool(true, "Stop triggers on candle close", group=G2, tooltip="On = a wick through the stop is ignored, only a close beyond it stops the trade (the 'CLOSE STOP'). Targets are always taken live.")
+int   cooldown   = input.int(5, "Min bars between entries", minval=0, group=G2)
+
+string G3 = "3. Targets"
+float rr1        = input.float(1.5, "TP1 fallback R:R", minval=0.5, step=0.1, group=G3, tooltip="Used when no opposite zone offers at least the minimum R:R.")
+float minRR      = input.float(1.0, "Min R:R to use opposite zone as TP1", minval=0.3, step=0.1, group=G3)
+float rr2        = input.float(3.0, "TP2 R:R", minval=1.0, step=0.1, group=G3)
+int   tp1Pct     = input.int(50, "% of position closed at TP1", minval=0, maxval=95, group=G3)
+bool  beAfterTp1 = input.bool(true, "Move stop to breakeven after TP1", group=G3)
+
+string G4 = "4. Display"
+color supCol      = input.color(color.red, "Supply colour", group=G4)
+color demCol      = input.color(color.green, "Demand colour", group=G4)
+bool  showPending = input.bool(true, "Draw the trade plan before the fill", group=G4)
+bool  showStats   = input.bool(true, "Show stats table", group=G4)
+
+string G5 = "5. Dashboard"
+string dashPosIn  = input.string("Top right", "Dashboard position", options=["Top right", "Top left", "Bottom right", "Bottom left"], group=G5)
+string dashSizeIn = input.string("Small", "Dashboard text size", options=["Tiny", "Small", "Normal"], group=G5)
+float  lots       = input.float(1.0, "Position size (lots / contracts)", minval=0.001, step=0.1, group=G5, tooltip="Used only for the dollar figures on the dashboard.")
+float  usdPerUnit = input.float(100.0, "USD per 1.0 price move per 1 lot", minval=0.0001, group=G5, tooltip="Used only for the dollar figures. XAUUSD: 1 lot = 100 oz, so a 1.0 move = $100 per lot. Change it for other instruments.")
+float  pipIn      = input.float(0.1, "Price distance of 1 pip (XAUUSD: 0.10 = 10 points)", minval=0.00001, step=0.01, group=G5, tooltip="Used for every pip figure on the dashboard and for the pip risk caps. XAUUSD: 0.10 (1 pip = 10 points of 0.01). Forex: 0.0001 (0.01 for JPY pairs). Indices: 1.0.")
+int    daysShown  = input.int(5, "Previous days listed", minval=1, maxval=10, group=G5, tooltip="How many previous days appear in the day-by-day list on the dashboard.")
+string dashTheme  = input.string("Black & Gold", "Dashboard colour theme", options=["Black & Gold", "Stealth Silver", "Obsidian Minimal"], group=G5, tooltip="Display only.")
+string pnlUnit    = input.string("$", "P&L display unit", options=["$", "R", "Pts"], group=G5, tooltip="Display only. $ = dollars (uses lots and USD per 1.0 move), R = risk multiples, Pts = pips.")
+
+string G6 = "6. Price action entry"
+string paMode = input.string("Pin bar or Engulfing", "Take the limit only on", options=["Off", "Rejection close", "Pin bar", "Engulfing", "Pin bar or Engulfing"], group=G6, tooltip="The bar that touches the zone must show this price action before the BUY / SELL LIMIT is taken. Off = take every touch (old behaviour).\nRejection close: sell closes back below the entry, buy closes back above.\nPin bar: long rejecting wick into the zone, close away from it.\nEngulfing: the touch bar engulfs the previous candle in the trade direction.")
+float  pinWick = input.float(0.5, "Pin bar: min rejecting wick (share of bar range)", minval=0.2, maxval=0.9, step=0.05, group=G6)
+bool   paWait  = input.bool(false, "No pattern on the touch: keep the zone for a later retest", group=G6, tooltip="On = a touch without the pattern does not use up the zone. Off = the first touch decides (zone is consumed even if no trade).")
+
+string G7 = "7. Interface"
+string uiMode = input.string("PC", "Interface", options=["PC", "Mobile"], group=G7, tooltip="Display only - no strategy value changes.\nPC = current layout.\nMobile = smaller labels and a small dashboard with the essentials only (status, entry/SL/TP, net result, win rate, today, last 2 trades).")
+string pipMode = input.string("Auto", "Pip size", options=["Auto", "Manual"], group=G7, tooltip="Auto = detected from the symbol: XAUUSD 0.10, XAGUSD 0.01, oil 0.01, indices (US30, NAS100, SPX500, GER40 ...) 1.0, forex 0.0001 (0.01 for JPY pairs), stocks 0.01. Crypto and any other CFD: scaled to the price (BTC 1.0, ETH 0.1, SOL 0.01, XRP 0.00001 ...).\nManual = uses 'Price distance of 1 pip' from group 5 (unchanged).")
+string paTiming = input.string("Live", "Price action timing", options=["Live", "Bar close"], group=G7, tooltip="Live = the pin bar / engulfing is checked on every tick of the touch candle and the limit is taken the moment the pattern is there (no waiting for the candle to close).\nBar close = old behaviour, the pattern is read only when the touch candle has closed.\nOnly used when 'Take the limit only on' is not Off.")
+bool   isMob  = uiMode == "Mobile"
+bool   twoLeg = entryMode == "Proximal + Mid (2 entries)"
+
+// ----------------------------------------------------------------- TYPES ----
+type Zone
+    float top
+    float bot
+    bool  sup
+    int   born
+    int   x0
+    float atr
+    bool  touched = false
+    bool  aOpen   = false
+    bool  bOpen   = false
+    box   bx   = na
+    line  lSl  = na
+    line  lT1  = na
+    line  lT2  = na
+    label bEnt = na
+    label bSl  = na
+    label bT1  = na
+    label bT2  = na
+
+// One open position (a zone can open two: first touch + mid)
+type Trade
+    bool  active = false
+    bool  sell   = false
+    int   zid    = 0
+    float entry  = na
+    float sl     = na
+    float tp1    = na
+    float tp2    = na
+    float risk   = na
+    float real   = 0.0
+    int   stage  = 0
+    int   bar    = 0
+    line  lnSl   = na
+    line  lnTp1  = na
+    line  lnTp2  = na
+    label lbSl   = na
+    label lbTp1  = na
+    label lbTp2  = na
+    box   bxTp   = na
+    box   bxSl   = na
+    label lbEnt  = na
+
+// ------------------------------------------------------- LABEL STYLING ----
+// Cosmetic only: deep-navy label body, fine accent-coloured lettering.
+color lxBg    = color.new(#0b1220, 4)
+color lxGold  = color.new(#fbbf24, 0)
+color lxPink  = color.new(#f472b6, 0)
+color lxSky   = color.new(#7dd3fc, 0)
+color lxIndigo= color.new(#a5b4fc, 0)
+color lxWin   = color.new(#34d399, 0)
+color lxLoss  = color.new(#fb7185, 0)
+
+// label sizes (PC keeps the current sizes, Mobile steps each one down)
+string sEnt = isMob ? size.small  : size.normal
+string sTp  = isMob ? size.tiny   : size.small
+string sRes = isMob ? size.tiny   : size.small
+string sAct = isMob ? size.small  : size.normal
+
+f_lxTxt(string name, float p) =>
+    name + "   " + str.tostring(p, format.mintick)
+
+// -------------------------------------------------------------- FUNCTIONS ----
+f_entry(float top, float bot, bool sup) =>
+    entryMode == "Mid" ? (top + bot) / 2.0 : (sup ? bot : top)
+
+// Nearest opposite zone edge in the direction of the trade (TP1 candidate)
+f_oppTarget(array<Zone> zs, bool isSell, float entryPx) =>
+    float best = na
+    for z in zs
+        if isSell and not z.sup and z.top < entryPx
+            best := na(best) ? z.top : math.max(best, z.top)
+        else if not isSell and z.sup and z.bot > entryPx
+            best := na(best) ? z.bot : math.min(best, z.bot)
+    best
+
+// Trade plan for a zone: [stop, risk, tp1, tp2]
+f_plan(array<Zone> zs, bool sup, float top, float bot, float entryPx, float atrNow) =>
+    float sl     = sup ? top + slBuf * atrNow : bot - slBuf * atrNow
+    float risk   = math.abs(sl - entryPx)
+    float dd     = sup ? -1.0 : 1.0
+    float opp    = f_oppTarget(zs, sup, entryPx)
+    bool  useOpp = not na(opp) and math.abs(opp - entryPx) >= minRR * risk
+    float t1     = useOpp ? opp : entryPx + dd * rr1 * risk
+    float t1d    = math.abs(t1 - entryPx)
+    float t2     = entryPx + dd * math.max(rr2 * risk, t1d + 0.5 * risk)
+    [sl, risk, t1, t2]
+
+f_mkPlan(Zone z, float sl, float t1, float t2) =>
+    string side  = z.sup ? "SELL" : "BUY"
+    color  mainC = z.sup ? color.red : color.green
+    int    x1    = bar_index + 1
+    z.lSl  := line.new(z.x0, sl, x1, sl, color=color.fuchsia, style=line.style_dashed)
+    z.lT1  := line.new(z.x0, t1, x1, t1, color=color.blue, style=line.style_dashed)
+    z.lT2  := line.new(z.x0, t2, x1, t2, color=color.new(color.blue, 40), style=line.style_dotted)
+    color  sideC = z.sup ? supCol : demCol
+    z.bEnt := na
+    z.bSl  := label.new(x1, sl, f_lxTxt("  " + side + (slOnClose ? " CLOSE STOP" : " STOP"), sl), style=label.style_label_left, color=color.new(#f472b6, 0), textcolor=color.new(#0b1220, 0), size=sTp)
+    z.bT1  := label.new(x1, t1, f_lxTxt("", t1), style=label.style_label_left, color=color.new(#16a34a, 0), textcolor=color.new(#ffffff, 0), size=sTp)
+    z.bT2  := label.new(x1, t2, f_lxTxt("", t2), style=label.style_label_left, color=color.new(#16a34a, 0), textcolor=color.new(#ffffff, 0), size=sTp)
+    true
+
+f_updPlan(Zone z, float sl, float t1, float t2) =>
+    int x1 = bar_index + 1
+    line.set_xy1(z.lSl, z.x0, sl)
+    line.set_xy2(z.lSl, x1, sl)
+    line.set_xy1(z.lT1, z.x0, t1)
+    line.set_xy2(z.lT1, x1, t1)
+    line.set_xy1(z.lT2, z.x0, t2)
+    line.set_xy2(z.lT2, x1, t2)
+    if not na(z.bEnt)
+        label.set_xy(z.bEnt, x1, (z.top + z.bot) / 2.0)
+    label.set_xy(z.bSl, x1, sl)
+    label.set_xy(z.bT1, x1, t1)
+    label.set_xy(z.bT2, x1, t2)
+    true
+
+f_freezePlan(Zone z) =>
+    if not na(z.bEnt)
+        label.set_x(z.bEnt, bar_index)
+    label.set_x(z.bSl, bar_index)
+    label.set_x(z.bT1, bar_index)
+    label.set_x(z.bT2, bar_index)
+    true
+
+f_delPlan(Zone z) =>
+    if not na(z.lSl)
+        line.delete(z.lSl)
+        line.delete(z.lT1)
+        line.delete(z.lT2)
+        if not na(z.bEnt)
+            label.delete(z.bEnt)
+        label.delete(z.bSl)
+        label.delete(z.bT1)
+        label.delete(z.bT2)
+        z.lSl := na
+        z.lT1 := na
+        z.lT2 := na
+        z.bEnt := na
+        z.bSl := na
+        z.bT1 := na
+        z.bT2 := na
+    true
+
+// ------------------------------------------- ACTIVE TRADE CHART LABELS ----
+// The labels of the OPEN trade: TP1 / TP2 in solid green, SL in solid pink,
+// pinned to the right edge and updated on every tick. Removed when the trade closes.
+color axGreen   = color.new(#16a34a, 0)
+color axGreenOk = color.new(#14532d, 0)
+color axPink    = color.new(#f472b6, 0)
+color axDark    = color.new(#0b1220, 0)
+color axWhite   = color.new(#ffffff, 0)
+color axMint    = color.new(#bbf7d0, 0)
+
+f_openShape(Trade t) =>
+    // position-tool shape: green reward box (entry -> TP2, TP1 line inside), red risk box (entry -> SL)
+    t.bxTp := box.new(bar_index, math.max(t.entry, t.tp2), bar_index + 1, math.min(t.entry, t.tp2), border_color=axGreen, border_width=1, bgcolor=color.new(axGreen, 80))
+    t.bxSl := box.new(bar_index, math.max(t.entry, t.sl), bar_index + 1, math.min(t.entry, t.sl), border_color=axPink, border_width=1, bgcolor=color.new(color.red, 72))
+    t.lbEnt := label.new(bar_index, t.entry, t.sell ? "SELL" : "BUY", style=t.sell ? label.style_label_down : label.style_label_up, color=t.sell ? color.red : axGreen, textcolor=axWhite, size=sTp)
+    true
+
+f_styleActive(Trade t, string tag) =>
+    int   x    = bar_index + 1
+    bool  be   = t.stage == 1 and beAfterTp1
+    float slLv = be ? t.entry : t.sl
+    float r1   = math.abs(t.tp1 - t.entry) / t.risk
+    float r2   = math.abs(t.tp2 - t.entry) / t.risk
+    if not na(t.lbSl)
+        label.set_xy(t.lbSl, x, slLv)
+        label.set_text(t.lbSl, (be ? "SL → BE  " : (slOnClose ? "SL (close)  " : "SL  ")) + str.tostring(slLv, format.mintick) + (be ? "" : "  -1R") + tag)
+        label.set_style(t.lbSl, label.style_label_left)
+        label.set_color(t.lbSl, axPink)
+        label.set_textcolor(t.lbSl, axDark)
+        label.set_size(t.lbSl, sAct)
+    if not na(t.lbTp1)
+        label.set_xy(t.lbTp1, x, t.tp1)
+        label.set_text(t.lbTp1, (t.stage >= 1 ? "TP1 ✅ HIT  " : "TP1  ") + str.tostring(t.tp1, format.mintick) + "  +" + str.tostring(r1, "#.#") + "R" + tag)
+        label.set_style(t.lbTp1, label.style_label_left)
+        label.set_color(t.lbTp1, t.stage >= 1 ? axGreenOk : axGreen)
+        label.set_textcolor(t.lbTp1, t.stage >= 1 ? axMint : axWhite)
+        label.set_size(t.lbTp1, sAct)
+    if not na(t.lbTp2)
+        label.set_xy(t.lbTp2, x, t.tp2)
+        label.set_text(t.lbTp2, "TP2  " + str.tostring(t.tp2, format.mintick) + "  +" + str.tostring(r2, "#.#") + "R" + tag)
+        label.set_style(t.lbTp2, label.style_label_left)
+        label.set_color(t.lbTp2, axGreen)
+        label.set_textcolor(t.lbTp2, axWhite)
+        label.set_size(t.lbTp2, sAct)
+    if not na(t.lnSl)
+        line.set_color(t.lnSl, axPink)
+        line.set_width(t.lnSl, 2)
+    if not na(t.lnTp1)
+        line.set_color(t.lnTp1, axGreen)
+        line.set_width(t.lnTp1, 2)
+    if not na(t.lnTp2)
+        line.set_color(t.lnTp2, color.new(axGreen, 35))
+        line.set_width(t.lnTp2, 2)
+    if not na(t.bxTp)
+        box.set_right(t.bxTp, bar_index + 1)
+        box.set_bgcolor(t.bxTp, color.new(axGreen, t.stage >= 1 ? 68 : 80))
+    if not na(t.bxSl)
+        box.set_right(t.bxSl, bar_index + 1)
+        box.set_bgcolor(t.bxSl, color.new(color.red, be ? 90 : 72))
+    true
+
+f_clearActive(Trade t) =>
+    if not na(t.lbSl)
+        label.delete(t.lbSl)
+    if not na(t.lbTp1)
+        label.delete(t.lbTp1)
+    if not na(t.lbTp2)
+        label.delete(t.lbTp2)
+    t.lbSl := na
+    t.lbTp1 := na
+    t.lbTp2 := na
+    // previous trades go back to the plain look: shape removed, lines restored
+    if not na(t.bxTp)
+        box.delete(t.bxTp)
+    if not na(t.bxSl)
+        box.delete(t.bxSl)
+    if not na(t.lbEnt)
+        label.delete(t.lbEnt)
+    t.bxTp := na
+    t.bxSl := na
+    t.lbEnt := na
+    if not na(t.lnSl)
+        line.set_color(t.lnSl, color.fuchsia)
+        line.set_width(t.lnSl, 1)
+    if not na(t.lnTp1)
+        line.set_color(t.lnTp1, color.blue)
+        line.set_width(t.lnTp1, 1)
+    if not na(t.lnTp2)
+        line.set_color(t.lnTp2, color.new(color.blue, 40))
+        line.set_width(t.lnTp2, 1)
+    true
+
+// ---------------------------------------------------- DASHBOARD HELPERS ----
+// Display only - none of this touches the strategy logic.
+var string symU     = str.upper(syminfo.ticker)
+var string rootU    = str.upper(syminfo.root)
+var string ccyList  = "|USD|EUR|GBP|JPY|AUD|NZD|CAD|CHF|CNH|SEK|NOK|DKK|PLN|MXN|ZAR|TRY|SGD|HKD|CZK|HUF|ILS|THB|"
+var bool   isGold   = str.contains(symU, "XAU") or str.contains(symU, "GOLD") or rootU == "GC" or rootU == "MGC"
+var bool   isSilver = str.contains(symU, "XAG") or str.contains(symU, "SILVER") or rootU == "SI"
+var bool   isOil    = str.contains(symU, "OIL") or str.contains(symU, "WTI") or str.contains(symU, "BRENT") or str.contains(symU, "XTI") or str.contains(symU, "XBR") or rootU == "CL" or rootU == "MCL" or rootU == "BZ"
+var bool   isGas    = str.contains(symU, "NGAS") or str.contains(symU, "XNG") or rootU == "NG"
+var bool   isIdx    = syminfo.type == "index" or str.contains(symU, "US30") or str.contains(symU, "DJ30") or str.contains(symU, "WS30") or str.contains(symU, "DJI") or str.contains(symU, "DOW") or str.contains(symU, "US100") or str.contains(symU, "NAS") or str.contains(symU, "NDX") or str.contains(symU, "NQ100") or str.contains(symU, "USTEC") or str.contains(symU, "US500") or str.contains(symU, "SPX") or str.contains(symU, "SP500") or str.contains(symU, "US2000") or str.contains(symU, "RUSSELL") or str.contains(symU, "GER") or str.contains(symU, "DAX") or str.contains(symU, "DE40") or str.contains(symU, "DE30") or str.contains(symU, "UK100") or str.contains(symU, "FTSE") or str.contains(symU, "JP225") or str.contains(symU, "JPN225") or str.contains(symU, "NI225") or str.contains(symU, "N225") or str.contains(symU, "NIKKEI") or str.contains(symU, "FRA40") or str.contains(symU, "CAC") or str.contains(symU, "EU50") or str.contains(symU, "STOXX") or str.contains(symU, "ES35") or str.contains(symU, "IBEX") or str.contains(symU, "HK50") or str.contains(symU, "HSI") or str.contains(symU, "CN50") or str.contains(symU, "AUS200") or rootU == "ES" or rootU == "MES" or rootU == "NQ" or rootU == "MNQ" or rootU == "YM" or rootU == "MYM" or rootU == "RTY" or rootU == "M2K"
+var bool   isFxPair = syminfo.type == "forex" or (str.length(symU) >= 6 and str.contains(ccyList, "|" + str.substring(symU, 0, 3) + "|") and str.contains(ccyList, "|" + str.substring(symU, 3, 6) + "|"))
+var bool   isJpy    = str.contains(symU, "JPY")
+// everything else (crypto, other CFDs): one pip = price magnitude / 10000 (BTC 1.0, ETH 0.1, SOL 0.01 ...)
+float  genPip   = close > 0 ? math.pow(10, math.floor(math.log10(close)) - 4) : syminfo.mintick
+float  autoPip  = isGold ? 0.1 : isSilver ? 0.01 : isOil ? 0.01 : isGas ? 0.001 : isIdx ? 1.0 : isFxPair ? (isJpy ? 0.01 : 0.0001) : syminfo.type == "stock" ? 0.01 : genPip
+float  pipSz   = pipMode == "Auto" ? autoPip : pipIn
+int    dayKey  = timestamp(syminfo.timezone, year, month, dayofmonth, 0, 0)
+string dashPos = dashPosIn == "Top right" ? position.top_right : dashPosIn == "Top left" ? position.top_left : dashPosIn == "Bottom right" ? position.bottom_right : position.bottom_left
+string dSz     = isMob ? size.tiny : (dashSizeIn == "Tiny" ? size.tiny : dashSizeIn == "Small" ? size.small : size.normal)
+
+// HUD theme palette (display only)
+bool  thGold   = dashTheme == "Black & Gold"
+bool  thSilver = dashTheme == "Stealth Silver"
+color cBg    = thGold ? color.new(#0B0D12, 8)  : thSilver ? color.new(#10131A, 8)  : color.new(#07080B, 6)
+color cHead  = thGold ? color.new(#161A24, 4)  : thSilver ? color.new(#1B202C, 4)  : color.new(#111319, 4)
+color cAlt   = thGold ? color.new(#11141D, 10) : thSilver ? color.new(#161A24, 10) : color.new(#0C0E14, 10)
+color cAcc   = thGold ? #D4AF37                : thSilver ? #C0C8D6                : #E2E8F0
+color cLine  = thGold ? color.new(#D4AF37, 65) : thSilver ? color.new(#94A3B8, 65) : color.new(#334155, 65)
+color cText  = #F8FAFC
+color cMute  = #94A3B8
+color cGreen = #10B981
+color cRed   = #EF4444
+color cAmber = #F59E0B
+
+// timeframe label stored with every trade (M5, M15, 1H, 4H, D ...)
+string tfTxt = timeframe.isseconds ? timeframe.period : (timeframe.isminutes ? (timeframe.multiplier >= 60 and timeframe.multiplier % 60 == 0 ? str.tostring(int(timeframe.multiplier / 60)) + "H" : "M" + str.tostring(timeframe.multiplier)) : timeframe.period)
+
+f_px(float p) =>
+    na(p) ? "-" : str.tostring(p, format.mintick)
+
+// signed pips / dollars / R for a price move or an R value
+f_pts(float move) =>
+    (move >= 0 ? "+" : "-") + str.tostring(math.abs(move) / pipSz, "#.#")
+
+f_usd(float move) =>
+    float v = move * lots * usdPerUnit
+    (v >= 0 ? "+$" : "-$") + str.tostring(math.abs(v), "#.##")
+
+f_ptsAbs(float move) =>
+    str.tostring(math.abs(move) / pipSz, "#.#")
+
+f_usdAbs(float move) =>
+    "$" + str.tostring(math.abs(move) * lots * usdPerUnit, "#.##")
+
+f_r(float r) =>
+    (r >= 0 ? "+" : "") + str.tostring(r, "#.##") + "R"
+
+f_pipsN(float move) =>
+    (move >= 0 ? "+" : "-") + str.tostring(math.abs(move) / pipSz, "#.#")
+
+f_cell(table t, int c, int r, string txt, color tc, color bg, string al) =>
+    table.cell(t, c, r, txt, text_color=tc, bgcolor=bg, text_size=dSz, text_halign=al)
+    true
+
+// ------------------------------------------------------------------ STATE ----
+var array<Zone> zones = array.new<Zone>()
+
+var array<Trade> trd = array.from(Trade.new(), Trade.new())   // slot 0 = first touch, slot 1 = mid
+var int   lastEntry = -100000
+
+var int   totalTr   = 0
+var int   wins      = 0
+var float sumR      = 0.0
+
+// dashboard bookkeeping (display only)
+var float sumPts    = 0.0
+var float gpPts     = 0.0
+var float glPts     = 0.0
+var float gpR       = 0.0
+var float glR       = 0.0
+var float peakR     = 0.0
+var float maxDDR    = 0.0
+var float peakPts   = 0.0
+var float maxDDPts  = 0.0
+var int   tp1Hits   = 0
+var int   tp2Hits   = 0
+var int   slHits    = 0
+
+// per-day bookkeeping (display only): one entry per day that had closed trades
+var array<int>   dayKeys   = array.new<int>()
+var array<int>   dayTrades = array.new<int>()
+var array<int>   dayWins   = array.new<int>()
+var array<float> dayPts    = array.new<float>()
+var array<float> dayR      = array.new<float>()
+
+// last trades (display only): newest is the last element
+var array<bool>   trSell = array.new<bool>()
+var array<string> trRes  = array.new<string>()
+var array<float>  trR    = array.new<float>()
+var array<float>  trPts  = array.new<float>()
+var array<string> trTf   = array.new<string>()
+var array<int>    trT    = array.new<int>()
+
+// per-bar event flags (for alerts)
+bool evBuy  = false
+bool evSell = false
+bool evWin  = false
+bool evLoss = false
+bool evTp1  = false
+
+// ----------------------------------------------------------- CALCULATIONS ----
+float atrV    = ta.atr(atrLen)
+float volAvg  = ta.sma(volume, volLen)
+float bodyV   = math.abs(close - open)
+bool  volOk   = not useVol or na(volAvg) or volume <= 0 or volume >= volMult * volAvg
+bool  bullImp = close > open and bodyV >= impMult * atrV and volOk
+bool  bearImp = close < open and bodyV >= impMult * atrV and volOk
+
+// price-action patterns on the current bar
+float rngV    = high - low
+float upW     = high - math.max(open, close)
+float loW     = math.min(open, close) - low
+bool  bullPin = rngV > 0 and loW / rngV >= pinWick and close > (high + low) / 2.0
+bool  bearPin = rngV > 0 and upW / rngV >= pinWick and close < (high + low) / 2.0
+bool  bullEng = close[1] < open[1] and close > open and close >= open[1] and open <= close[1]
+bool  bearEng = close[1] > open[1] and close < open and close <= open[1] and open >= close[1]
+
+// does the touch bar confirm the limit? (sup = sell limit at a supply zone)
+f_paOk(bool sup, float entryPx) =>
+    bool rej = sup ? close < entryPx : close > entryPx
+    bool pin = sup ? bearPin : bullPin
+    bool eng = sup ? bearEng : bullEng
+    switch paMode
+        "Off"                  => true
+        "Rejection close"      => rej
+        "Pin bar"              => pin
+        "Engulfing"            => eng
+        "Pin bar or Engulfing" => pin or eng
+        => true
+
+// ------------------------------------------------------------- MAIN LOGIC ----
+// LIVE: runs on every tick. Pine replays the bar from its start at each tick, so
+// every rule is built from the bar's running high / low (they only extend).
+// Order on the ENTRY bar cannot be read from high / low, so there TP1 / TP2 count
+// only once the last price is beyond them, latched with varip so a bounce cannot
+// undo it. Candle-close rules stay on the close: "Stop triggers on candle close",
+// zone invalidation, and the pattern if "Price action timing" is Bar close.
+varip int  rtBar = -1
+varip array<bool> latT1 = array.new<bool>(2, false)
+varip array<bool> latT2 = array.new<bool>(2, false)
+varip bool latSup = false
+varip bool latDem = false
+if bar_index != rtBar
+    rtBar := bar_index
+    latT1.set(0, false)
+    latT1.set(1, false)
+    latT2.set(0, false)
+    latT2.set(1, false)
+    latSup := false
+    latDem := false
+
+if bar_index > atrLen + baseMax
+
+    // ---- 1. zones: refresh plans, detect the touch (fill), second entry, expire
+    if zones.size() > 0
+        for i = zones.size() - 1 to 0
+            Zone z = zones.get(i)
+
+            // the box keeps growing until the zone is consumed by its first touch
+            if not (z.touched and freshOnly)
+                box.set_right(z.bx, bar_index)
+
+            float entry = f_entry(z.top, z.bot, z.sup)
+            [pSl, pRisk, pT1, pT2] = f_plan(zones, z.sup, z.top, z.bot, entry, z.atr)
+
+            // keep the pending plan on screen and current
+            if showPending and not na(z.lSl) and not (z.touched and freshOnly)
+                f_updPlan(z, pSl, pT1, pT2)
+
+            bool touched = z.sup ? high >= entry : low <= entry
+            if touched
+                bool eligible = not (freshOnly and z.touched)
+                bool rejOk    = not requireRej or (z.sup ? close < entry : close > entry)
+
+                // price action: Live = seen on any tick of the touch candle (latched for the bar),
+                // Bar close = read only once the touch candle has closed
+                bool paLive   = paMode == "Off" ? true : f_paOk(z.sup, entry)
+                if paMode != "Off" and paTiming == "Live" and paLive
+                    if z.sup
+                        latSup := true
+                    else
+                        latDem := true
+                bool paSeen   = z.sup ? latSup : latDem
+                bool paOk     = paMode == "Off" ? true : (paTiming == "Live" ? (paLive or paSeen) : (barstate.isconfirmed and paLive))
+                bool paWaitTk = paMode != "Off" and paTiming == "Bar close" and not barstate.isconfirmed
+
+                // not confirmed yet / no pattern: leave the zone alone and wait
+                bool hold = eligible and rejOk and (paWaitTk or (paWait and not paOk))
+                if not hold
+                    z.touched := true
+                    box.set_bgcolor(z.bx, color.new(z.sup ? supCol : demCol, 92))
+                    bool opened = false
+                    bool busy   = trd.get(0).active or trd.get(1).active
+
+                    if eligible and rejOk and paOk and not busy and bar_index - lastEntry >= cooldown and pRisk > syminfo.mintick
+                        opened := true
+                        Trade legA = trd.get(0)
+                        legA.active := true
+                        legA.sell   := z.sup
+                        legA.zid    := z.born
+                        legA.entry  := entry
+                        legA.sl     := pSl
+                        legA.tp1    := pT1
+                        legA.tp2    := pT2
+                        legA.risk   := pRisk
+                        legA.real   := 0.0
+                        legA.stage  := 0
+                        legA.bar    := bar_index
+                        lastEntry   := bar_index
+                        z.aOpen     := true
+
+                        // make sure the plan objects exist, then hand them over to the trade
+                        if na(z.lSl)
+                            f_mkPlan(z, pSl, pT1, pT2)
+                        f_updPlan(z, pSl, pT1, pT2)
+                        f_freezePlan(z)
+                        legA.lnSl  := z.lSl
+                        legA.lnTp1 := z.lT1
+                        legA.lnTp2 := z.lT2
+                        legA.lbSl  := z.bSl
+                        legA.lbTp1 := z.bT1
+                        legA.lbTp2 := z.bT2
+                        f_openShape(legA)
+                        line.set_x2(legA.lnSl, bar_index)
+                        line.set_x2(legA.lnTp1, bar_index)
+                        line.set_x2(legA.lnTp2, bar_index)
+                        z.lSl := na
+                        z.lT1 := na
+                        z.lT2 := na
+                        z.bEnt := na
+                        z.bSl := na
+                        z.bT1 := na
+                        z.bT2 := na
+                        if z.sup
+                            evSell := true
+                        else
+                            evBuy := true
+
+                    // first touch consumes the zone: remove its pending plan if no trade was opened
+                    if not opened and freshOnly
+                        f_delPlan(z)
+
+            // ---- second entry: the 50% level of the same zone ----------------
+            if twoLeg and z.aOpen and not z.bOpen
+                Trade legA2 = trd.get(0)
+                Trade legB  = trd.get(1)
+                float midPx = (z.top + z.bot) / 2.0
+                // only while entry 1 of THIS zone is open and has not reached TP1
+                bool aLive  = legA2.active and legA2.zid == z.born and legA2.stage == 0
+                bool midHit = z.sup ? high >= midPx : low <= midPx
+                if aLive and not legB.active and midHit
+                    [bSl, bRisk, bT1, bT2] = f_plan(zones, z.sup, z.top, z.bot, midPx, z.atr)
+                    if bRisk > syminfo.mintick
+                        legB.active := true
+                        legB.sell   := z.sup
+                        legB.zid    := z.born
+                        legB.entry  := midPx
+                        legB.sl     := bSl
+                        legB.tp1    := bT1
+                        legB.tp2    := bT2
+                        legB.risk   := bRisk
+                        legB.real   := 0.0
+                        legB.stage  := 0
+                        legB.bar    := bar_index
+                        z.bOpen     := true
+
+                        f_mkPlan(z, bSl, bT1, bT2)
+                        f_freezePlan(z)
+                        legB.lnSl  := z.lSl
+                        legB.lnTp1 := z.lT1
+                        legB.lnTp2 := z.lT2
+                        legB.lbSl  := z.bSl
+                        legB.lbTp1 := z.bT1
+                        legB.lbTp2 := z.bT2
+                        f_openShape(legB)
+                        line.set_x2(legB.lnSl, bar_index)
+                        line.set_x2(legB.lnTp1, bar_index)
+                        line.set_x2(legB.lnTp2, bar_index)
+                        z.lSl := na
+                        z.lT1 := na
+                        z.lT2 := na
+                        z.bEnt := na
+                        z.bSl := na
+                        z.bT1 := na
+                        z.bT2 := na
+                        if z.sup
+                            evSell := true
+                        else
+                            evBuy := true
+
+            // a zone is invalid once a bar CLOSES through it, or when it is too old
+            bool dead = (barstate.isconfirmed and (z.sup ? close > z.top : close < z.bot)) or (bar_index - z.born > maxAge)
+            if dead
+                f_delPlan(z)
+                // keep the limit zone on the chart: freeze and fade it instead of deleting
+                box.set_right(z.bx, bar_index)
+                box.set_bgcolor(z.bx, color.new(z.sup ? supCol : demCol, 94))
+                box.set_border_color(z.bx, color.new(z.sup ? supCol : demCol, 70))
+                zones.remove(i)
+
+    // ---- 2. manage every open position (also on its entry bar, no waiting) ---
+    // TARGETS are taken LIVE (every tick). The STOP can trigger on the candle close,
+    // and is always evaluated AFTER the targets, so a target touched earlier in the
+    // candle can never be cancelled by a close-based stop.
+    for slot = 0 to 1
+        Trade t = trd.get(slot)
+        if t.active
+            bool  entryBar = bar_index == t.bar
+            float d        = t.sell ? -1.0 : 1.0
+            float frac     = tp1Pct / 100.0
+            string legTag  = twoLeg ? "  #" + str.tostring(slot + 1) : ""
+
+            // entry bar: the bar's low/high may have happened BEFORE the fill, so a
+            // target only counts once the last price is beyond it (latched)
+            if entryBar
+                if (t.sell ? close <= t.tp1 : close >= t.tp1)
+                    latT1.set(slot, true)
+                if (t.sell ? close <= t.tp2 : close >= t.tp2)
+                    latT2.set(slot, true)
+
+            bool  tp1Hit  = entryBar ? latT1.get(slot) : (t.sell ? low <= t.tp1 : high >= t.tp1)
+            bool  tp2Hit  = entryBar ? latT2.get(slot) : (t.sell ? low <= t.tp2 : high >= t.tp2)
+            bool  done    = false
+            bool  stopNow = false
+            string res    = ""
+            float curSl   = (t.stage == 1 and beAfterTp1) ? t.entry : t.sl
+
+            // wick stop (only when "Stop triggers on candle close" is OFF): keeps the
+            // old pessimistic rule, the stop wins if stop and target share a bar
+            if not slOnClose
+                stopNow := t.sell ? high >= curSl : low <= curSl
+
+            // TARGETS: live, before any close-based stop
+            if not stopNow
+                if t.stage == 0 and tp1Hit
+                    // PARTIAL CLOSE: tp1Pct % of the position is closed at TP1 right now
+                    float part = frac * d * (t.tp1 - t.entry) / t.risk
+                    t.real += part
+                    t.stage := 1
+                    evTp1  := true
+                    if beAfterTp1
+                        line.set_y1(t.lnSl, t.entry)
+                        line.set_y2(t.lnSl, t.entry)
+                if t.stage == 1 and tp2Hit
+                    t.real += (1.0 - frac) * d * (t.tp2 - t.entry) / t.risk
+                    done := true
+                    res  := "TP2"
+
+            // STOP ON CANDLE CLOSE: only on the closing tick, after the targets, and
+            // against the stop level that applies once TP1 has been taken
+            if slOnClose and not done
+                curSl   := (t.stage == 1 and beAfterTp1) ? t.entry : t.sl
+                stopNow := barstate.isconfirmed and (t.sell ? close >= curSl : close <= curSl)
+
+            if stopNow
+                float px     = slOnClose ? close : curSl
+                float remain = t.stage == 0 ? 1.0 : 1.0 - frac
+                t.real += remain * d * (px - t.entry) / t.risk
+                done := true
+                res  := t.stage == 0 ? "STOP" : (beAfterTp1 ? "BE STOP" : "STOP")
+
+            if done
+                totalTr += 1
+                tp1Hits += t.stage >= 1 ? 1 : 0
+                tp2Hits += res == "TP2" ? 1 : 0
+                slHits  += res == "STOP" ? 1 : 0
+                sumR    += t.real
+                // dashboard bookkeeping (display only)
+                sumPts  += t.real * t.risk
+                gpR     += t.real > 0 ? t.real : 0.0
+                glR     += t.real > 0 ? 0.0 : t.real
+                gpPts   += t.real > 0 ? t.real * t.risk : 0.0
+                glPts   += t.real > 0 ? 0.0 : t.real * t.risk
+                peakR    := math.max(peakR, sumR)
+                maxDDR   := math.max(maxDDR, peakR - sumR)
+                peakPts  := math.max(peakPts, sumPts)
+                maxDDPts := math.max(maxDDPts, peakPts - sumPts)
+                // per-day bookkeeping (display only)
+                if dayKeys.size() == 0 or dayKeys.last() != dayKey
+                    dayKeys.push(dayKey)
+                    dayTrades.push(0)
+                    dayWins.push(0)
+                    dayPts.push(0.0)
+                    dayR.push(0.0)
+                    if dayKeys.size() > 60
+                        dayKeys.shift()
+                        dayTrades.shift()
+                        dayWins.shift()
+                        dayPts.shift()
+                        dayR.shift()
+                int li = dayKeys.size() - 1
+                dayTrades.set(li, dayTrades.get(li) + 1)
+                if t.real > 0
+                    dayWins.set(li, dayWins.get(li) + 1)
+                dayPts.set(li, dayPts.get(li) + t.real * t.risk)
+                dayR.set(li, dayR.get(li) + t.real)
+                // last-trades list: side, outcome, result, pips and the timeframe it was taken on
+                trSell.push(t.sell)
+                trRes.push(res)
+                trR.push(t.real)
+                trPts.push(t.real * t.risk)
+                trTf.push(tfTxt)
+                trT.push(time)
+                if trR.size() > 60
+                    trSell.shift()
+                    trRes.shift()
+                    trR.shift()
+                    trPts.shift()
+                    trTf.shift()
+                    trT.shift()
+                if t.real > 0
+                    wins += 1
+                    evWin := true
+                else
+                    evLoss := true
+                line.set_x2(t.lnSl, bar_index)
+                line.set_x2(t.lnTp1, bar_index)
+                line.set_x2(t.lnTp2, bar_index)
+                f_clearActive(t)
+                t.active := false
+            else
+                line.set_x2(t.lnSl, bar_index)
+                line.set_x2(t.lnTp1, bar_index)
+                line.set_x2(t.lnTp2, bar_index)
+                f_styleActive(t, legTag)
+
+    // ---- 3. create a new zone when the impulse candle closes ---------------
+    if barstate.isconfirmed and (bullImp or bearImp)
+        int   cnt = 0
+        float hiB = na
+        float loB = na
+        for k = 1 to baseMax
+            if high[k] - low[k] <= baseRng * atrV[k]
+                cnt += 1
+                hiB := na(hiB) ? high[k] : math.max(hiB, high[k])
+                loB := na(loB) ? low[k] : math.min(loB, low[k])
+            else
+                break
+        if cnt >= 1
+            bool brk     = bullImp ? close > hiB : close < loB
+            bool sizeOk  = maxZoneAtr <= 0 or hiB - loB <= maxZoneAtr * atrV
+            bool overlap = false
+            for zz in zones
+                if zz.sup == bearImp and hiB > zz.bot and loB < zz.top
+                    overlap := true
+            if brk and sizeOk and not overlap
+                if zones.size() >= maxZones
+                    Zone oldest = zones.shift()
+                    f_delPlan(oldest)
+                    box.set_bgcolor(oldest.bx, color.new(oldest.sup ? supCol : demCol, 94))
+                    box.set_border_color(oldest.bx, color.new(oldest.sup ? supCol : demCol, 70))
+                color zc = bearImp ? supCol : demCol
+                box   b  = box.new(left=bar_index - cnt, top=hiB, right=bar_index, bottom=loB, border_color=color.new(zc, 30), border_width=1, bgcolor=color.new(zc, 82))
+                Zone  nz = Zone.new(top=hiB, bot=loB, sup=bearImp, born=bar_index, x0=bar_index - cnt, atr=atrV, touched=false, bx=b)
+                zones.push(nz)
+                if showPending
+                    float nEntry = f_entry(nz.top, nz.bot, nz.sup)
+                    [nSl, nRisk, nT1, nT2] = f_plan(zones, nz.sup, nz.top, nz.bot, nEntry, nz.atr)
+                    f_mkPlan(nz, nSl, nT1, nT2)
+
+// -------------------------------------------------------------- DASHBOARD ----
+// HUD style (Black & Gold / Stealth Silver / Obsidian Minimal). Display only.
+// Shown/hidden by the existing "Show stats table" input.
+bool  inTrade   = trd.get(0).active or trd.get(1).active
+int   nShow    = isMob ? math.min(2, daysShown) : daysShown
+int   dashRows = isMob ? 12 : 18 + daysShown
+int   dashCols = 3
+var table dash   = table.new(dashPos, dashCols, dashRows, bgcolor=cBg, border_color=color.new(cLine, 82), border_width=1, frame_color=cLine, frame_width=1)
+var bool  merged = false
+
+// P&L text in the chosen display unit: rv = value in R, mv = value as a price move
+f_pnl(float rv, float mv) =>
+    pnlUnit == "R" ? f_r(rv) : (pnlUnit == "Pts" ? f_pts(mv) + " pips" : f_usd(mv))
+
+if barstate.islast and showStats
+    if not merged
+        table.merge_cells(dash, 0, 1, 2, 1)
+        merged := true
+
+    // ---- trade block: the active trade, else the nearest pending zone -------
+    string badge   = "NO PENDING ZONE"
+    string badgeM  = "NO ZONE"
+    color  badgeBg = cHead
+    color  badgeTc = cMute
+    string vSide   = "-"
+    float  vEntry  = na
+    float  vSl     = na
+    float  vT1     = na
+    float  vT2     = na
+    bool   vSell   = false
+    bool   haveSet = false
+    bool   vTp1Done = false   // TP1 already hit on the displayed trade
+
+    if inTrade
+        // primary position: entry 1 if it is open, else entry 2
+        Trade pv   = trd.get(0).active ? trd.get(0) : trd.get(1)
+        bool  both = trd.get(0).active and trd.get(1).active
+        haveSet := true
+        vSell   := pv.sell
+        vSide   := pv.sell ? "SELL" : "BUY"
+        vEntry  := pv.entry
+        vSl     := (pv.stage == 1 and beAfterTp1) ? pv.entry : pv.sl
+        vT1     := pv.tp1
+        vT2     := pv.tp2
+        vTp1Done := pv.stage == 1
+        badge   := "ACTIVE 💡 " + vSide + (both ? " x2" : "") + "  |  " + (pv.stage == 0 ? "OPEN" : "TP1 DONE ✅ " + str.tostring(tp1Pct) + "% CLOSED")
+        badgeM  := vSide + (both ? " x2" : "") + (pv.stage == 0 ? "  OPEN" : "  TP1 DONE ✅")
+        badgeBg := color.new(pv.sell ? cRed : cGreen, 62)
+        badgeTc := cText
+    else
+        Zone  nz = na
+        float nd = na
+        for zq in zones
+            if not zq.touched
+                float eq    = f_entry(zq.top, zq.bot, zq.sup)
+                float distq = math.abs(close - eq)
+                if na(nd) or distq < nd
+                    nd := distq
+                    nz := zq
+        if not na(nz)
+            float dEntry = f_entry(nz.top, nz.bot, nz.sup)
+            [dSl, dRisk, dT1, dT2] = f_plan(zones, nz.sup, nz.top, nz.bot, dEntry, nz.atr)
+            haveSet := true
+            vSell   := nz.sup
+            vSide   := nz.sup ? "SELL LIMIT🔻" : "BUY LIMIT⬆"
+            vEntry  := dEntry
+            vSl     := dSl
+            vT1     := dT1
+            vT2     := dT2
+            badge   := "NEXT  " + vSide + "  |  " + f_ptsAbs(nd) + " pips away"
+            badgeM  := (nz.sup ? "SELL" : "BUY") + " LIMIT  " + f_ptsAbs(nd) + "p"
+            badgeBg := color.new(cAcc, 78)
+            badgeTc := cText
+
+    color sideCol = vSell ? cRed : cGreen
+    float riskMv  = haveSet ? math.abs(vSl - vEntry) : na
+    float rew1    = haveSet ? math.abs(vT1 - vEntry) : na
+    float rew2    = haveSet ? math.abs(vT2 - vEntry) : na
+
+    // floating P/L of the open position(s): realised part + open part at the last price
+    float floatMv  = na
+    float floatR   = na
+    float openR    = 0.0
+    float openPts  = 0.0
+    if inTrade
+        floatMv := 0.0
+        floatR  := 0.0
+        for fs = 0 to 1
+            Trade ft = trd.get(fs)
+            if ft.active
+                float dF  = ft.sell ? -1.0 : 1.0
+                float rem = ft.stage == 0 ? 1.0 : 1.0 - tp1Pct / 100.0
+                float mv  = ft.real * ft.risk + rem * dF * (close - ft.entry)
+                floatMv += mv
+                floatR  += mv / ft.risk
+                openR   += ft.real
+                openPts += ft.real * ft.risk
+    color floatCol = na(floatMv) ? cMute : (floatMv >= 0 ? cGreen : cRed)
+    color tintTp1  = vTp1Done ? color.new(cGreen, 80) : cBg
+
+    // ---- account figures (a TP1 already banked on the open trade counts right away)
+    int    losses  = totalTr - wins
+    float  gpRd    = gpR + (openR > 0 ? openR : 0.0)
+    float  gpPtsd  = gpPts + (openPts > 0 ? openPts : 0.0)
+    float  sumRd   = sumR + openR
+    float  sumPtsd = sumPts + openPts
+    float  winRate = totalTr > 0 ? 100.0 * wins / totalTr : 0.0
+    color  wrCol   = totalTr == 0 ? cMute : (winRate >= 50.0 ? cGreen : cRed)
+    float  pfV     = glR < 0 ? gpR / math.abs(glR) : na
+    float  avgWinR = wins > 0 ? gpR / wins : na
+    float  avgLosR = losses > 0 ? math.abs(glR) / losses : na
+    float  avgRR   = (not na(avgWinR) and not na(avgLosR) and avgLosR > 0) ? avgWinR / avgLosR : na
+    float  tp1Rate = totalTr > 0 ? 100.0 * tp1Hits / totalTr : 0.0
+    float  tp2Rate = totalTr > 0 ? 100.0 * tp2Hits / totalTr : 0.0
+    float  slRate  = totalTr > 0 ? 100.0 * slHits / totalTr : 0.0
+    color  netCol  = sumRd >= 0 ? cGreen : cRed
+
+    int   dN       = dayKeys.size()
+    bool  hasToday = dN > 0 and dayKeys.get(dN - 1) == dayKey
+    int   tdTr     = hasToday ? dayTrades.get(dN - 1) : 0
+    int   tdW      = hasToday ? dayWins.get(dN - 1) : 0
+    float tdPts    = hasToday ? dayPts.get(dN - 1) : 0.0
+    float tdR      = hasToday ? dayR.get(dN - 1) : 0.0
+    float tdWr     = tdTr > 0 ? 100.0 * tdW / tdTr : 0.0
+    color tdWrCol  = tdTr == 0 ? cMute : (tdWr >= 50.0 ? cGreen : cRed)
+    color tdCol    = tdPts > 0 ? cGreen : (tdPts < 0 ? cRed : cText)
+    int   tN       = trR.size()
+
+    // ---- brand header ---------------------------------------------------------
+    f_cell(dash, 0, 0, "◈ KAI-PRO", cAcc, cHead, text.align_left)
+    f_cell(dash, 1, 0, syminfo.ticker + " " + tfTxt, cText, cHead, text.align_center)
+    f_cell(dash, 2, 0, "Khodor Al Zein", cMute, cHead, text.align_right)
+    f_cell(dash, 0, 1, isMob ? badgeM : badge, badgeTc, badgeBg, text.align_center)
+
+    if isMob
+        // ---- MOBILE: the essentials only ---------------------------------------
+        f_cell(dash, 0, 2, "Entry", cMute, cBg, text.align_left)
+        f_cell(dash, 1, 2, f_px(vEntry), haveSet ? sideCol : cMute, cBg, text.align_left)
+        f_cell(dash, 2, 2, "", cMute, cBg, text.align_right)
+        f_cell(dash, 0, 3, vTp1Done and beAfterTp1 ? "SL BE🔒" : "SL", cMute, cAlt, text.align_left)
+        f_cell(dash, 1, 3, f_px(vSl), cRed, cAlt, text.align_left)
+        f_cell(dash, 2, 3, haveSet ? f_ptsAbs(riskMv) : "", cMute, cAlt, text.align_right)
+        f_cell(dash, 0, 4, vTp1Done ? "TP1 ✅" : "TP1", vTp1Done ? cGreen : cMute, tintTp1, text.align_left)
+        f_cell(dash, 1, 4, f_px(vT1), cGreen, tintTp1, text.align_left)
+        f_cell(dash, 2, 4, vTp1Done ? "DONE" : (haveSet ? f_ptsAbs(rew1) : ""), vTp1Done ? cGreen : cMute, tintTp1, text.align_right)
+        f_cell(dash, 0, 5, "TP2", cMute, cAlt, text.align_left)
+        f_cell(dash, 1, 5, f_px(vT2), cGreen, cAlt, text.align_left)
+        f_cell(dash, 2, 5, haveSet ? f_ptsAbs(rew2) : "", cMute, cAlt, text.align_right)
+        f_cell(dash, 0, 6, "Float", cMute, cBg, text.align_left)
+        f_cell(dash, 1, 6, inTrade ? f_r(floatR) : "-", floatCol, cBg, text.align_left)
+        f_cell(dash, 2, 6, inTrade ? f_pnl(floatR, floatMv) : "", floatCol, cBg, text.align_right)
+        f_cell(dash, 0, 7, "NET P&L", cText, cAlt, text.align_left)
+        f_cell(dash, 1, 7, sumRd >= 0 ? "PROFIT" : "DRAWDOWN", netCol, cAlt, text.align_left)
+        f_cell(dash, 2, 7, f_pnl(sumRd, sumPtsd), netCol, cAlt, text.align_right)
+        f_cell(dash, 0, 8, "WIN RATE", cMute, cBg, text.align_left)
+        f_cell(dash, 1, 8, totalTr > 0 ? str.tostring(winRate, "0.0") + "%" : "-", wrCol, cBg, text.align_left)
+        f_cell(dash, 2, 8, str.tostring(wins) + "W " + str.tostring(losses) + "L", cMute, cBg, text.align_right)
+        f_cell(dash, 0, 9, "Today", cMute, cAlt, text.align_left)
+        f_cell(dash, 1, 9, str.tostring(tdW) + "W / " + str.tostring(tdTr - tdW) + "L", cMute, cAlt, text.align_left)
+        f_cell(dash, 2, 9, f_pnl(tdR, tdPts), tdCol, cAlt, text.align_right)
+        for dr = 0 to 1
+            int   ix  = tN - 1 - dr
+            color bgR = dr % 2 == 0 ? cBg : cAlt
+            if ix >= 0
+                float xR = trR.get(ix)
+                color xC = xR > 0 ? cGreen : (xR < 0 ? cRed : cMute)
+                f_cell(dash, 0, 10 + dr, trSell.get(ix) ? "▼ SELL" : "▲ BUY", cText, bgR, text.align_left)
+                f_cell(dash, 1, 10 + dr, f_r(xR), xC, bgR, text.align_left)
+                f_cell(dash, 2, 10 + dr, trTf.get(ix), cAcc, bgR, text.align_right)
+            else
+                f_cell(dash, 0, 10 + dr, "-", cMute, bgR, text.align_left)
+                f_cell(dash, 1, 10 + dr, "", cMute, bgR, text.align_left)
+                f_cell(dash, 2, 10 + dr, "", cMute, bgR, text.align_right)
+    else
+        // ---- PC: active trade / next zone ----------------------------------------
+        f_cell(dash, 0, 2, "Entry🎯", cMute, cBg, text.align_left)
+        f_cell(dash, 1, 2, f_px(vEntry), haveSet ? sideCol : cMute, cBg, text.align_center)
+        f_cell(dash, 2, 2, haveSet ? (vSell ? "SELL" : "BUY") : "", haveSet ? sideCol : cMute, cBg, text.align_right)
+        f_cell(dash, 0, 3, vTp1Done and beAfterTp1 ? "Stop (BE)🔒" : "Stop loss❌", cMute, cAlt, text.align_left)
+        f_cell(dash, 1, 3, f_px(vSl), cRed, cAlt, text.align_center)
+        f_cell(dash, 2, 3, haveSet ? f_ptsAbs(riskMv) + " pips" : "", cMute, cAlt, text.align_right)
+        f_cell(dash, 0, 4, vTp1Done ? "Take profit 1 ✅" : "Take profit 1🚀", vTp1Done ? cGreen : cMute, tintTp1, text.align_left)
+        f_cell(dash, 1, 4, f_px(vT1), cGreen, tintTp1, text.align_center)
+        f_cell(dash, 2, 4, haveSet ? (vTp1Done ? "✔ HIT  " : "") + f_ptsAbs(rew1) + " pips" : "", vTp1Done ? cGreen : cMute, tintTp1, text.align_right)
+        f_cell(dash, 0, 5, "Take profit 2🚀", cMute, cAlt, text.align_left)
+        f_cell(dash, 1, 5, f_px(vT2), cGreen, cAlt, text.align_center)
+        f_cell(dash, 2, 5, haveSet ? f_ptsAbs(rew2) + " pips" : "", cMute, cAlt, text.align_right)
+        f_cell(dash, 0, 6, "Floating P/L💸", cMute, cBg, text.align_left)
+        f_cell(dash, 1, 6, inTrade ? f_r(floatR) : "-", floatCol, cBg, text.align_center)
+        f_cell(dash, 2, 6, inTrade ? f_pnl(floatR, floatMv) : "", floatCol, cBg, text.align_right)
+
+        // ---- account ---------------------------------------------------------------
+        f_cell(dash, 0, 7, "ACCOUNT P&L", cAcc, cHead, text.align_left)
+        f_cell(dash, 1, 7, "PF " + (na(pfV) ? (gpR > 0 ? "inf" : "-") : str.tostring(pfV, "0.00")), cMute, cHead, text.align_center)
+        f_cell(dash, 2, 7, str.tostring(totalTr) + " TRADES", cMute, cHead, text.align_right)
+        f_cell(dash, 0, 8, "WIN RATE", cMute, cBg, text.align_left)
+        f_cell(dash, 1, 8, totalTr > 0 ? str.tostring(winRate, "0.0") + "%" : "-", wrCol, cBg, text.align_center)
+        f_cell(dash, 2, 8, "R:R " + (na(avgRR) ? "-" : str.tostring(avgRR, "0.00") + "R"), cAcc, cBg, text.align_right)
+        f_cell(dash, 0, 9, "TP1: " + str.tostring(tp1Rate, "0") + "%", cGreen, cAlt, text.align_left)
+        f_cell(dash, 1, 9, "TP2: " + str.tostring(tp2Rate, "0") + "%", cAcc, cAlt, text.align_center)
+        f_cell(dash, 2, 9, "SL: " + str.tostring(slRate, "0") + "%", cRed, cAlt, text.align_right)
+        f_cell(dash, 0, 10, "Total Profit", cMute, cBg, text.align_left)
+        f_cell(dash, 1, 10, str.tostring(wins) + "W", cGreen, cBg, text.align_center)
+        f_cell(dash, 2, 10, f_pnl(gpRd, gpPtsd), cGreen, cBg, text.align_right)
+        f_cell(dash, 0, 11, "Total Loss", cMute, cAlt, text.align_left)
+        f_cell(dash, 1, 11, str.tostring(losses) + "L", cRed, cAlt, text.align_center)
+        f_cell(dash, 2, 11, f_pnl(glR, glPts), cRed, cAlt, text.align_right)
+        f_cell(dash, 0, 12, "NET P&L", cText, cBg, text.align_left)
+        f_cell(dash, 1, 12, sumRd >= 0 ? "PROFIT" : "DRAWDOWN", netCol, cBg, text.align_center)
+        f_cell(dash, 2, 12, f_pnl(sumRd, sumPtsd), netCol, cBg, text.align_right)
+
+        // ---- today -----------------------------------------------------------------
+        f_cell(dash, 0, 13, "TODAY'S SESSION", cAcc, cHead, text.align_left)
+        f_cell(dash, 1, 13, str.format_time(dayKey, "EEE dd MMM", syminfo.timezone), cMute, cHead, text.align_center)
+        f_cell(dash, 2, 13, "DAILY RESET", cMute, cHead, text.align_right)
+        f_cell(dash, 0, 14, "Trades Today", cMute, cBg, text.align_left)
+        f_cell(dash, 1, 14, str.tostring(tdW) + "W / " + str.tostring(tdTr - tdW) + "L", cMute, cBg, text.align_center)
+        f_cell(dash, 2, 14, str.tostring(tdTr), cText, cBg, text.align_right)
+        f_cell(dash, 0, 15, "Today Win Rate", cMute, cAlt, text.align_left)
+        f_cell(dash, 1, 15, tdTr == 0 ? "IDLE" : (tdWr >= 50.0 ? "ON TRACK" : "BELOW 50%"), tdWrCol, cAlt, text.align_center)
+        f_cell(dash, 2, 15, str.tostring(tdWr, "0.0") + "%", tdWrCol, cAlt, text.align_right)
+        f_cell(dash, 0, 16, "Today's P&L", cText, cBg, text.align_left)
+        f_cell(dash, 1, 16, f_r(tdR), tdCol, cBg, text.align_center)
+        f_cell(dash, 2, 16, f_pnl(tdR, tdPts), tdCol, cBg, text.align_right)
+
+        // ---- last trades: newest first, with the timeframe each one was taken on ----
+        f_cell(dash, 0, 17, "LAST TRADES", cAcc, cHead, text.align_left)
+        f_cell(dash, 1, 17, "Result", cMute, cHead, text.align_center)
+        f_cell(dash, 2, 17, "TF  |  Pips", cMute, cHead, text.align_right)
+        for dr = 0 to nShow - 1
+            int   ix  = tN - 1 - dr
+            color bgR = dr % 2 == 0 ? cBg : cAlt
+            if ix >= 0
+                float xR = trR.get(ix)
+                color xC = xR > 0 ? cGreen : (xR < 0 ? cRed : cMute)
+                f_cell(dash, 0, 18 + dr, (trSell.get(ix) ? "▼ SELL  " : "▲ BUY  ") + str.format_time(trT.get(ix), "dd MMM HH:mm", syminfo.timezone), cText, bgR, text.align_left)
+                f_cell(dash, 1, 18 + dr, trRes.get(ix) + "  " + f_r(xR), xC, bgR, text.align_center)
+                f_cell(dash, 2, 18 + dr, trTf.get(ix) + "  " + f_pipsN(trPts.get(ix)), xC, bgR, text.align_right)
+            else
+                f_cell(dash, 0, 18 + dr, "-", cMute, bgR, text.align_left)
+                f_cell(dash, 1, 18 + dr, "", cMute, bgR, text.align_center)
+                f_cell(dash, 2, 18 + dr, "", cMute, bgR, text.align_right)
+// ----------------------------------------------------------------- ALERTS ----
+alertcondition(evBuy,  "BUY LIMIT filled",   "Demand zone retest: BUY LIMIT filled on {{ticker}} ({{interval}})")
+alertcondition(evSell, "SELL LIMIT filled",  "Supply zone retest: SELL LIMIT filled on {{ticker}} ({{interval}})")
+alertcondition(evTp1,  "TP1 partial close", "TP1 hit, partial closed on {{ticker}} ({{interval}})")
+alertcondition(evWin,  "Trade closed in profit", "Zone trade closed in profit on {{ticker}} ({{interval}})")
+alertcondition(evLoss, "Trade stopped out",  "Zone trade stopped out on {{ticker}} ({{interval}})")
